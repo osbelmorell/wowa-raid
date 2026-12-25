@@ -1,0 +1,8 @@
+## Interface: 16001
+## Title: WoWA Raid
+## Notes: Raid assistant for WoW: Forever (Raid Journal, boss cards, timers, raid helper, fight reviews). Works only for members of the guilds in Data\Guilds.lua.
+## Author: osbel
+## Version: 1.1.1
+
+Data\Guilds.lua
+Gate.lua

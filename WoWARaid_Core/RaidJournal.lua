@@ -1,0 +1,1284 @@
+-- WoW Assistant: the Raid Journal window (split out of RaidGuide.lua, D-320): boss list, Overview / Abilities / Timeline /
+-- Map / Lead & pulls pages, the minimap button. Blizzard's Adventure Guide look (H169); journal look: PortraitFrameTemplate
+-- etc. (H22, H145, H169), Texture:SetAtlas (B43), EJ_* (H196), C_Map art layers (H197), ns.API.AddMinimapButton.
+local ADDON_NAME, ns = ...
+local RG = ns.RG
+local safe, plain, isSecret, clock = RG.safe, RG.plain, RG.isSecret, RG.clock
+local St = ns.Style
+local uiScale, lab, S, ROLE_NAME = RG.uiScale, RG.lab, RG.S, RG.ROLE_NAME
+local raid, setRaid, raidKeys, raidLabel, eachRaid, findBoss, inRaidZone = RG.raid, RG.setRaid, RG.raidKeys, RG.raidLabel,
+  RG.eachRaid, RG.findBoss, RG.inRaidZone
+local formRole, targetsFor, timesOf, schedule, cdPlan = RG.formRole, RG.targetsFor, RG.timesOf, RG.schedule, RG.cdPlan
+local defPlanLines, timelineText, showCard = RG.defPlanLines, RG.timelineText, RG.showCard
+local roster, names, compCheck, assignText, planText, JOB = RG.roster, RG.names, RG.compCheck, RG.assignText, RG.planText, RG.JOB
+
+---------------------------------------------------------------------------
+-- raid journal window (all bosses), Blizzard's Adventure Guide look (H169)
+---------------------------------------------------------------------------
+local EJTEX = "Interface\\EncounterJournal\\UI-EncounterJournalTextures"
+-- colours for the reading pane (D-279, DESIGN.md: at most 3 per block): gold labels, white text, grey notes; red / green mean
+-- danger / good only (the blue role and orange lead labels were two more colours)
+local C_RED, C_ROLE, C_MUTED, C_OK, C_LEAD = "|cffff4d40", "|cffffd161", "|cff9e9ea8", "|cff61e061", "|cffffd161"
+local WIN_W, WIN_H = 980, 640           -- journal window (D-279; drawn at the raid size / 1.35, so 1.0 by default)
+local RAIL_W = 280                      -- boss list on the left
+local PANE_X = RAIL_W + 28              -- left edge of the reading pane
+local PANE_W = WIN_W - PANE_X - 40      -- text width (room for the wheel)
+local win, listScroll, listChild, inner, scroll
+local list = {}
+local selected
+local ej = { portraits = {} }
+
+local function ejLoad()
+  if ej.done or InCombatLockdown() or not ns.db then return end
+  if not (raid() and raid().gameJournal) then return end -- D-320: only a raid whose data asks for it (bdJournalID is that raid's); the journal is empty on Forever anyway (H196)
+  if EncounterJournal and EncounterJournal.IsShown and EncounterJournal:IsShown() then return end
+  local id = ns.db.bdJournalID
+  if not id and inRaidZone() and C_EncounterJournal then
+    local mapID = plain(select(8, safe(GetInstanceInfo)))
+    id = mapID and plain(safe(C_EncounterJournal.GetInstanceForGameMap, mapID))
+    if id then ns.db.bdJournalID = id end
+  end
+  -- D-278 (user: "the Journal is missing bosses headshots"): outside the raid, find it in the journal's raid list the way
+  -- Blizzard's Adventure Guide does (H196: EJ_SelectTier + EJ_GetInstanceByIndex(i, true) per tier), then put the tier back
+  if not id and not ej.searched and EJ_GetNumTiers and EJ_SelectTier and EJ_GetInstanceByIndex then
+    ej.searched = true
+    local want = raid().name
+    local cur = plain(safe(EJ_GetCurrentTier))
+    for t = 1, plain(safe(EJ_GetNumTiers)) or 0 do
+      safe(EJ_SelectTier, t)
+      ej.tiers = t
+      for i = 1, 60 do
+        local iid, iname = safe(EJ_GetInstanceByIndex, i, true)
+        iid, iname = plain(iid), plain(iname)
+        if not iid then break end
+        if iname == want then id = iid; break end
+      end
+      if id then break end
+    end
+    if cur then safe(EJ_SelectTier, cur) end
+    if id then ns.db.bdJournalID = id end
+  end
+  if not id or not EJ_SelectInstance then return end
+  ej.done = true
+  safe(EJ_SelectInstance, id)
+  local _, _, bg, _, _, btnImg = safe(EJ_GetInstanceInfo, id)
+  ej.bg, ej.button = plain(bg), plain(btnImg)
+  ns.db.bdButtonImage = ej.button
+  for i = 1, 20 do
+    local name, _, encID = safe(EJ_GetEncounterInfoByIndex, i)
+    if not encID then break end
+    local b = findBoss(plain(name))
+    if b then ej.portraits[b.key] = plain(select(5, safe(EJ_GetCreatureInfo, 1, encID))) end
+  end
+end
+
+local function paperPots(b)
+  local parts = {}
+  for _, p in ipairs(b.pots or {}) do
+    local n = safe(C_Item.GetItemCount, p[1]) or 0
+    parts[#parts + 1] = ("  %s%d|r x %s"):format(n > 0 and C_OK or C_RED, n, p[2])
+  end
+  return #parts > 0 and table.concat(parts, "\n") or nil
+end
+
+local SEC = "\001"
+local SHUT = "\003" -- after SEC: a section that starts folded (D-279)
+local function head(s) return SEC .. s end
+local function bullets(text, sep, keep)
+  local parts = {}
+  local pat = "(.-)" .. sep:gsub("%p", "%%%0")
+  for part in (text .. sep):gmatch(pat) do
+    part = part:match("^%s*(.-)%s*$")
+    if part ~= "" then parts[#parts + 1] = part end
+  end
+  for i, part in ipairs(parts) do
+    if keep and i < #parts then part = part .. keep end
+    parts[i] = "- " .. (part:gsub("^%l", string.upper))
+  end
+  return table.concat(parts, "\n")
+end
+local function dash(t) local o = {}; for _, s in ipairs(t or {}) do o[#o + 1] = "- " .. s end; return table.concat(o, "\n") end
+local heads, bodies = {}, {}
+local function foldStore()
+  ns.db.folds = ns.db.folds or {}
+  ns.db.folds.journal = ns.db.folds.journal or {}
+  return ns.db.folds.journal
+end
+-- ability cards (D-279, user: "pages are walls of text"): one card per ability from the timers + the loop, merged by name:
+-- diamond icon, a severity edge (red / yellow / blue), who it hits, when, and what YOU do. Yours first, most dangerous first.
+local SEVN = { High = 3, Medium = 2, Low = 1 }
+local SEVC = { High = { 1, 0.3, 0.25 }, Medium = { 1, 0.8, 0.15 }, Low = { 0.3, 0.6, 1 } }
+-- style v2 (mockup 2.1): the severity also as a word, so the edge colour is never the only signal (DESIGN.md 7.12)
+local SEVW = { High = "Deadly", Medium = "Hurts", Low = "Light" }
+local cardPool = {}
+local function abilitiesOf(b, role)
+  local by, order = {}, {}
+  local function add(e, t, inLoop)
+    if e.lead or not e.name then return end -- lead-only calls ("Squall in 5") are not abilities
+    local k = e.name:lower()
+    local a = by[k]
+    if not a then
+      a = { name = e.name, key = k, spell = e.spell, icon = e.icon, sev = e.sev or "Medium", who = {}, pre = 0, loop = 0, ev = e }
+      by[k] = a; order[#order + 1] = a
+    end
+    if (SEVN[e.sev or "Medium"] or 2) > (SEVN[a.sev] or 2) then a.sev = e.sev end
+    if e.who then for _, w in ipairs(e.who) do a.who[w] = true end else a.all = true end
+    if t and (not a.first or t < a.first) then a.first = t end
+    if inLoop then a.loop = a.loop + 1 else a.pre = a.pre + 1 end
+    if e.every then a.every = e.every end
+    if e.est and not RG.labTimes(b.key, e) then a.est = true end -- D-332: a backtested lab timer is not a guess
+    if not a.labT and e.spell then a.labT = RG.labTimer(b.key, e.spell) end
+    if not a.ev.say and e.say then a.ev = e end
+    a.spell, a.icon = a.spell or e.spell, a.icon or e.icon
+  end
+  for _, e in ipairs(b.timers or {}) do add(e, timesOf(e, 600)[1], false) end
+  for _, e in ipairs(b.abilities or {}) do add(e, nil, false) end -- D-293: known from guides, time not measured yet
+  local c = b.cycle
+  if c then for _, e in ipairs(c.events or {}) do add(e, (c.start or 0) + (e.off or 0), true) end end
+  for _, a in ipairs(order) do
+    a.mine = a.all or a.who[role] or false
+    local w = {}
+    if a.all then w[1] = "Everyone" else
+      for _, r in ipairs({ "tank", "healer", "melee", "ranged" }) do if a.who[r] then w[#w + 1] = ROLE_NAME[r] end end
+    end
+    a.whoText = table.concat(w, ", ")
+    local when = a.first and ("first " .. clock(a.first)) or ""
+    if a.every then when = when .. (", every %d s"):format(math.floor(a.every + 0.5))
+    elseif a.loop > 0 and c then
+      when = when .. (a.loop == 1 and (", then every %d s"):format(math.floor(c.len + 0.5))
+        or (", then %d times every %d s"):format(a.loop, math.floor(c.len + 0.5)))
+    end
+    if when == "" then when = "time not measured yet" end
+    a.when = when:gsub("^first ", RG.guideOnly(b) and "about " or "first "):gsub(", every ", RG.guideOnly(b) and ", about every " or ", every ")
+      .. (RG.guideOnly(b) and " (guides)" or (a.est and " (moves a little)" or "")) -- D-333 (audit R9)
+    if RG.guideOnly(b) and a.first then a.labLine = "Times from guides / another guild's kill, not your logs: no bars until your own pulls are measured." end
+    -- D-332 (audit R12): how sure the time is: pulls measured and the first cast's earliest..latest in your logs
+    local lt = a.labT
+    if lt and lt.firstMin and lt.firstMax then
+      a.labLine = ("Your logs: %d pulls, first cast %s-%s%s"):format(lt.pulls or 0, clock(lt.firstMin), clock(lt.firstMax),
+        lt.trusted and "; bars checked on pulls they were not fitted on" or "")
+    end
+    local say = a.ev.say or {}
+    a.todo = say[role] or (b.avoid and b.avoid[a.key]) or say.all or ""
+  end
+  table.sort(order, function(x, y)
+    if x.mine ~= y.mine then return x.mine end
+    if x.sev ~= y.sev then return (SEVN[x.sev] or 0) > (SEVN[y.sev] or 0) end
+    return (x.first or 999) < (y.first or 999)
+  end)
+  return order
+end
+
+local function makeCard()
+  local St = ns.Style
+  local c = CreateFrame("Frame", nil, inner)
+  c:SetWidth(PANE_W)
+  c.plate = c:CreateTexture(nil, "BACKGROUND")
+  c.plate:SetAllPoints(c)
+  c.plate:SetColorTexture(1, 1, 1, 0.035)
+  c.edge = St.Edge(c, SEVC.Medium) -- style v2: the kit's 3 px left edge in the severity colour (fillCard recolours it)
+  c.dia = St.Diamond(c, 40)
+  c.dia:SetPoint("TOPLEFT", c, "TOPLEFT", 12, -8)
+  c.name = c:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  c.name:SetPoint("TOPLEFT", c, "TOPLEFT", 64, -10)
+  c.name:SetJustifyH("LEFT")
+  c.when = c:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  c.when:SetPoint("TOPRIGHT", c, "TOPRIGHT", -12, -12)
+  c.when:SetJustifyH("RIGHT")
+  c.when:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
+  c.text = c:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  c.text:SetPoint("TOPLEFT", c, "TOPLEFT", 64, -30)
+  c.text:SetWidth(PANE_W - 64 - 12)
+  c.text:SetJustifyH("LEFT")
+  c.text:SetSpacing(3)
+  c.text:SetTextColor(0.92, 0.92, 0.92)
+  return c
+end
+
+local function fillCard(c, a)
+  local col = SEVC[a.sev] or SEVC.Medium
+  St.Edge(c, col) -- left edge and square frame edge share the severity colour; the word says it too
+  c.dia:SetColor(col[1], col[2], col[3], 1)
+  local icon = a.spell and safe(C_Spell.GetSpellTexture, a.spell)
+  if icon == nil or isSecret(icon) then icon = a.icon end
+  c.dia.icon:SetShown(icon ~= nil)
+  if icon then c.dia.icon:SetTexture(icon) end
+  c.name:SetText(a.name .. " " .. C_MUTED .. "· " .. (SEVW[a.sev] or SEVW.Medium)
+    .. (a.whoText ~= "" and (" · " .. a.whoText) or "") .. "|r")
+  c.when:SetText(a.when)
+  local body = a.todo .. (a.labLine and ((a.todo ~= "" and "\n" or "") .. C_MUTED .. a.labLine .. "|r") or "")
+  c.text:SetText(body)
+  c:SetHeight(math.max(56, 30 + (body ~= "" and c.text:GetStringHeight() or 0) + 12))
+  c:SetAlpha(a.mine and 1 or 0.5)
+end
+
+-- Map tab (D-281, H198): the learnt floors as buttons, the floor drawn from the game's map tiles (as Blizzard's map does:
+-- Blizzard_MapCanvasDetailLayer.lua), each boss pulled on it as a numbered diamond; the page's boss in gold.
+local mapView, mapFloor
+local function mapFloors()
+  local r = raid()
+  local store = ns.db and ns.db.raidMaps and r and ns.db.raidMaps[r.name]
+  local fl = {}
+  for id, v in pairs(store or {}) do fl[#fl + 1] = { id = id, name = v.name ~= "" and v.name or ("Floor " .. id), h = v.h or 0 } end
+  table.sort(fl, function(a, b) if a.h ~= b.h then return a.h < b.h end return a.id < b.id end)
+  return fl
+end
+ns.RaidMapFloors = mapFloors
+local function drawMap(bossKey, y)
+  local St = ns.Style
+  local V = mapView
+  if not V then
+    V = CreateFrame("Frame", nil, inner)
+    V.btns, V.tiles, V.pins = {}, {}, {}
+    V.art = CreateFrame("Frame", nil, V)
+    V.bg = V.art:CreateTexture(nil, "BACKGROUND")
+    V.bg:SetAllPoints(V.art)
+    V.bg:SetColorTexture(0, 0, 0, 0.55)
+    V.none = V:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    V.none:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
+    mapView = V
+  end
+  if V.boss ~= bossKey then V.boss = bossKey; mapFloor = nil end
+  V:ClearAllPoints()
+  V:SetPoint("TOPLEFT", inner, "TOPLEFT", 0, -y)
+  V:SetWidth(PANE_W)
+  V:Show()
+  local floors = mapFloors()
+  local spots = ns.db and ns.db.bossSpot or {}
+  local spot = spots[bossKey]
+  local cur
+  for _, f in ipairs(floors) do if f.id == mapFloor then cur = f.id end end
+  if not cur then
+    for _, f in ipairs(floors) do if spot and f.id == spot.m then cur = f.id end end
+  end
+  cur = cur or (floors[1] and floors[1].id)
+  -- floor buttons (only when the raid has more than one)
+  local h, x = 0, 0
+  for i, f in ipairs(floors) do
+    local b = V.btns[i]
+    if not b then
+      b = CreateFrame("Button", nil, V, "UIPanelButtonTemplate")
+      ns.Style.SkinButton(b) -- D-276
+      b:SetHeight(24)
+      b:SetScript("OnClick", function(self) mapFloor = self.id; ns.RaidGuideRefresh(true) end)
+      V.btns[i] = b
+    end
+    b.id = f.id
+    b:SetText(f.name)
+    b:SetWidth(math.max(80, #f.name * 7 + 30))
+    b:ClearAllPoints()
+    b:SetPoint("TOPLEFT", V, "TOPLEFT", x, 0)
+    St.SetSelected(b, f.id == cur)
+    b:SetShown(#floors > 1)
+    x = x + b:GetWidth() + 8
+  end
+  for i = #floors + 1, #V.btns do V.btns[i]:Hide() end
+  if #floors > 1 then h = 24 + 8 end
+  -- the floor picture
+  local layers = cur and safe(C_Map.GetMapArtLayers, cur)
+  local li = type(layers) == "table" and layers[1]
+  local tex = li and safe(C_Map.GetMapArtLayerTextures, cur, 1)
+  local nt, np = 0, 0
+  V.art:ClearAllPoints()
+  V.art:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -h)
+  if li and type(tex) == "table" and #tex > 0 and (li.layerWidth or 0) > 0 and (li.tileWidth or 0) > 0 then
+    local W, H = li.layerWidth, li.layerHeight
+    local sc = PANE_W / W
+    local artH = math.floor(H * sc + 0.5)
+    V.art:SetSize(PANE_W, artH)
+    V.art:Show()
+    V.none:Hide()
+    local cols, rows = math.ceil(W / li.tileWidth), math.ceil(H / li.tileHeight)
+    for row = 1, rows do
+      for col = 1, cols do
+        local fid = tex[(row - 1) * cols + col]
+        if fid then
+          nt = nt + 1
+          local t = V.tiles[nt]
+          if not t then t = V.art:CreateTexture(nil, "ARTWORK"); V.tiles[nt] = t end
+          -- the last row / column is cut to the layer's edge (the tile itself is full size)
+          local vw = math.min(li.tileWidth, W - (col - 1) * li.tileWidth)
+          local vh = math.min(li.tileHeight, H - (row - 1) * li.tileHeight)
+          t:SetTexture(fid, nil, nil, "TRILINEAR")
+          t:SetTexCoord(0, vw / li.tileWidth, 0, vh / li.tileHeight)
+          t:SetSize(vw * sc, vh * sc)
+          t:ClearAllPoints()
+          t:SetPoint("TOPLEFT", V.art, "TOPLEFT", (col - 1) * li.tileWidth * sc, -(row - 1) * li.tileHeight * sc)
+          t:Show()
+        end
+      end
+    end
+    -- bosses pulled on this floor: numbered diamonds; this page's boss bigger and gold
+    for i, b in ipairs(raid().bosses) do
+      local s = spots[b.key]
+      if s and s.m == cur then
+        np = np + 1
+        local p = V.pins[np]
+        if not p then
+          p = St.Diamond(V.art, 30)
+          p.num = p:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+          p.num:SetPoint("CENTER")
+          V.pins[np] = p
+        end
+        local me = b.key == bossKey
+        p:SetSize(me and 34 or 26, me and 34 or 26)
+        p.fill:SetColorTexture(0, 0, 0, me and 0.85 or 0.7)
+        if me then p:SetColor(St.GOLD[1], St.GOLD[2], St.GOLD[3], 1) else p:SetColor(1, 1, 1, 0.5) end
+        p.num:SetText(i)
+        p.num:SetTextColor(me and St.GOLD[1] or 0.85, me and St.GOLD[2] or 0.85, me and St.GOLD[3] or 0.85)
+        p:SetFrameLevel(V.art:GetFrameLevel() + (me and 3 or 2))
+        p:ClearAllPoints()
+        p:SetPoint("CENTER", V.art, "TOPLEFT", s.x * PANE_W, -s.y * artH)
+        p:Show()
+      end
+    end
+    h = h + artH
+  else
+    V.art:Hide()
+    V.none:ClearAllPoints()
+    V.none:SetPoint("TOPLEFT", V, "TOPLEFT", 12, -h)
+    V.none:SetText(cur and "The game gives no map picture for this floor." or "")
+    V.none:SetShown(cur ~= nil)
+    if cur then h = h + 20 end
+  end
+  for i = nt + 1, #V.tiles do V.tiles[i]:Hide() end
+  for i = np + 1, #V.pins do V.pins[i]:Hide() end
+  V:SetHeight(math.max(h, 1))
+  return h
+end
+
+local function layout(L)
+  -- L: strings (text), head() strings (a folding section bar), or { cards = {...} } (ability cards, D-279)
+  local curSec = { body = {} }
+  local secs = { curSec }
+  for _, e in ipairs(L) do
+    if type(e) == "string" and e:sub(1, 1) == SEC then
+      curSec = { title = e:sub(2), body = {} }
+      secs[#secs + 1] = curSec
+    else
+      curSec.body[#curSec.body + 1] = e
+    end
+  end
+  local y, nh, nb, nc = 0, 0, 0, 0
+  local usedMap = false
+  local function text(buf)
+    if #buf == 0 then return end
+    nb = nb + 1
+    local fs = bodies[nb]
+    if not fs then
+      fs = inner:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+      fs:SetWidth(PANE_W - 24)
+      fs:SetJustifyH("LEFT")
+      fs:SetSpacing(3)
+      fs:SetTextColor(0.92, 0.92, 0.92)
+      bodies[nb] = fs
+    end
+    fs:ClearAllPoints()
+    fs:SetPoint("TOPLEFT", inner, "TOPLEFT", 12, -y)
+    fs:SetText(table.concat(buf, "\n"))
+    fs:Show()
+    y = y + fs:GetStringHeight() + 12
+  end
+  for _, s in ipairs(secs) do
+    if s.title then
+      nh = nh + 1
+      local h = heads[nh]
+      if not h then
+        h = ns.Style.Header(inner, PANE_W)
+        h:SetScript("OnMouseUp", function(self)
+          foldStore()[self.key] = self.closed and true or false -- remember what you see now (open = true)
+          ns.RaidGuideRefresh(true) -- defined below (renderGuide is a later local); keeps the scroll
+        end)
+        heads[nh] = h
+      end
+      local title, shut = s.title, false
+      if title:sub(1, 1) == SHUT then title, shut = title:sub(2), true end
+      h.key = title:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("%d+", "#")
+      local f = foldStore()[h.key]
+      s.closed = (f == false) or (f == nil and shut)
+      h.closed = s.closed
+      h:SetOpen(not s.closed)
+      h:ClearAllPoints()
+      h:SetPoint("TOPLEFT", inner, "TOPLEFT", 0, -y)
+      h.title:SetText(title)
+      h:Show()
+      y = y + 26 + 8
+    end
+    if not s.closed then
+      local buf = {}
+      for _, e in ipairs(s.body) do
+        if type(e) == "table" and e.map then
+          text(buf); buf = {}
+          usedMap = true
+          y = y + drawMap(e.map, y) + 12
+        elseif type(e) == "table" and e.cards then
+          text(buf); buf = {}
+          for _, a in ipairs(e.cards) do
+            nc = nc + 1
+            local c = cardPool[nc] or makeCard()
+            cardPool[nc] = c
+            fillCard(c, a)
+            c:ClearAllPoints()
+            c:SetPoint("TOPLEFT", inner, "TOPLEFT", 0, -y)
+            c:Show()
+            y = y + c:GetHeight() + 8
+          end
+          y = y + 4
+        elseif type(e) == "string" then
+          buf[#buf + 1] = e
+        end
+      end
+      text(buf)
+      y = y + 12 -- 24 between sections with the 12 after the text (DESIGN.md xl)
+    end
+  end
+  for i = nh + 1, #heads do heads[i]:Hide() end
+  for i = nb + 1, #bodies do bodies[i]:Hide() end
+  for i = nc + 1, #cardPool do cardPool[i]:Hide() end
+  if mapView and not usedMap then mapView:Hide() end
+  inner:SetHeight(y + 10)
+end
+
+-- "Your pulls" from the Raid Lab (combat logs) + the in-game reviews (RaidReview.lua)
+local function pullsSection(L, b)
+  local s = lab(b.key)
+  local inGame = ns.RaidReviewCount and ns.RaidReviewCount(b.key) or 0
+  if not s and inGame == 0 then return end
+  L[#L + 1] = head("Your pulls: what to fix")
+  if s then
+    L[#L + 1] = C_MUTED .. ("From your combat logs (Raid Lab %s): %d pulls, %d kill(s)%s.\nProgress: %s|r"):format(ns.RaidLab.generated or "?",
+      s.pulls, s.kills, s.best and (", best wipe " .. math.floor(s.best + 0.5) .. "%") or "", table.concat(s.trend or {}, " > "))
+    if #(s.wrong or {}) > 0 then L[#L + 1] = C_RED .. "Went wrong:|r\n" .. dash(s.wrong) end
+    if #(s.worked or {}) > 0 then L[#L + 1] = C_OK .. "Working:|r\n" .. dash(s.worked) end
+    if #(s.improve or {}) > 0 then L[#L + 1] = C_ROLE .. "Improve:|r\n" .. dash(s.improve) end
+    if s.coach and #s.coach > 0 then
+      local c = {}
+      for _, p in ipairs(s.coach) do c[#c + 1] = ("- %s: %d deaths, %d avoidable hits%s"):format(p.name, p.deaths, p.hits, p.by ~= "" and (", most to " .. p.by) or "") end
+      L[#L + 1] = C_LEAD .. "Players to talk to:|r\n" .. table.concat(c, "\n")
+    end
+  end
+  if inGame > 0 then L[#L + 1] = C_MUTED .. ("%d fight review(s) from the game: press Reports at the top or type \"/wraid bd review\".|r"):format(inGame) end
+end
+
+-- boss pages (D-279): 5 tabs. Overview = your job + what kills + how to kill; Abilities = cards; Timeline; Map (D-281); Lead & pulls
+local TABS = { { "overview", "Overview" }, { "abilities", "Abilities" }, { "timeline", "Timeline" }, { "map", "Map" }, { "lead", "Lead & pulls" } }
+local tab = "overview"
+local ROLE_USE = { tank = "tank", healer = "healer", melee = "melee", ranged = "ranged" }
+
+-- raid buff check (D-270): out of combat only (auras are hidden in combat / encounters, H35), raid buffs asked only when the class
+-- that gives them is in the raid (who gives what: your logs, H190); flask + Well Fed (H51) for everyone
+local buffResult
+local function hasAny(unit, names)
+  for _, n in ipairs(names) do
+    local a = safe(C_UnitAuras.GetAuraDataBySpellName, unit, n, "HELPFUL")
+    if a then return n end
+  end
+end
+local MANA = { PRIEST = true, MAGE = true, WARLOCK = true, DRUID = true, PALADIN = true, SHAMAN = true, HUNTER = true }
+local function buffCheck()
+  local P = raid().prep
+  if not P then return nil end
+  if InCombatLockdown() then return { err = "Buffs can't be checked in a fight. Press Buff check after it." } end
+  local R = roster()
+  local res = { at = time(), missing = {}, ok = {}, n = #R.list }
+  local function miss(what, who) res.missing[what] = res.missing[what] or {}; table.insert(res.missing[what], who) end
+  for _, p in ipairs(R.list) do
+    if safe(UnitExists, p.unit) and not safe(UnitIsDeadOrGhost, p.unit) then
+      if not hasAny(p.unit, P.flask) then miss("Flask", p.name) end
+      if not hasAny(p.unit, { P.food }) then miss("Food (Well Fed)", p.name) end
+      for _, bf in ipairs(P.buffs) do
+        if R.classes[bf.cls] and (not bf.mana or MANA[p.class]) and not hasAny(p.unit, bf.any) then miss(bf.name, p.name) end
+      end
+    end
+  end
+  buffResult = res
+  return res
+end
+ns.RaidBuffCheck = buffCheck
+local function buffLines(res)
+  if not res then return { C_MUTED .. "Not checked yet. Press Buff check between pulls, with everyone close.|r" } end
+  if res.err then return { C_RED .. res.err .. "|r" } end
+  local out, keys = {}, {}
+  for k in pairs(res.missing) do keys[#keys + 1] = k end
+  table.sort(keys)
+  for _, k in ipairs(keys) do
+    local w = res.missing[k]
+    out[#out + 1] = ("%sMissing %s|r on %d: %s"):format(C_RED, k, #w, table.concat(w, ", "))
+  end
+  if #out == 0 then out[1] = C_OK .. ("All %d players have a flask, food and the raid buffs your classes give."):format(res.n) .. "|r" end
+  out[#out + 1] = C_MUTED .. ("Checked %s. Players far away may show as missing.|r"):format(date("%H:%M", res.at))
+  return out
+end
+ns.RaidBuffText = function()
+  local res = buffResult or buffCheck()
+  local o = { "Buff check:" }
+  for _, s in ipairs(buffLines(res)) do o[#o + 1] = (s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")) end
+  return table.concat(o, "\n")
+end
+
+local function prepLines(L, role, b)
+  local r = raid()
+  local P = r.prep
+  if not P then return end
+  L[#L + 1] = head(("What to bring: %s"):format(ROLE_NAME[role] or role))
+  L[#L + 1] = dash(P.use.all)
+  L[#L + 1] = C_ROLE .. (ROLE_NAME[role] or role) .. ":|r\n" .. dash(P.use[ROLE_USE[role] or "melee"] or {})
+  L[#L + 1] = "Food: " .. P.foodNames .. "."
+  local fl = {}
+  for _, f in ipairs(r.flasks) do
+    local c = safe(C_Item.GetItemCount, f[1]) or 0
+    fl[#fl + 1] = ("%s%d|r x %s"):format(c > 0 and C_OK or C_RED, c, f[2])
+  end
+  L[#L + 1] = head("In your bags")
+  L[#L + 1] = table.concat(fl, "\n")
+  local pots = b and paperPots(b)
+  if pots then L[#L + 1] = pots end
+  L[#L + 1] = C_MUTED .. "Sources: wowforeverprogress.com raid preparation (Natural flasks); umbralmarket.com raid-night baskets (built from Classic guides); your combat logs (what your raiders used).|r"
+end
+
+-- raid strength (D-270): what your comp brings and what it lacks, from the roster + your logs + gear checks
+local function strengthLines(L, R)
+  local P = raid().prep
+  L[#L + 1] = head("Raid strength")
+  local o = {}
+  o[#o + 1] = ("%sTanks %d, healers %d, damage %d|r (your kills used 2 / 2 / 6)."):format((#R.tanks >= 2 and #R.healers >= 2) and C_OK or C_RED, #R.tanks, #R.healers, #R.dps)
+  if P then
+    local have, lack = {}, {}
+    for _, bf in ipairs(P.buffs) do if R.classes[bf.cls] then have[#have + 1] = bf.name else lack[#lack + 1] = ("%s (no %s)"):format(bf.name, bf.cls:sub(1, 1) .. bf.cls:sub(2):lower()) end end
+    o[#o + 1] = C_OK .. "Raid buffs you bring:|r " .. (#have > 0 and table.concat(have, ", ") or "none")
+    if #lack > 0 then o[#o + 1] = C_RED .. "Missing:|r " .. table.concat(lack, ", ") end
+  end
+  local kit = (ns.RaidLab and ns.RaidLab.kit) or {}
+  local jobs = {}
+  for _, p in ipairs(R.list) do
+    for _, j in ipairs(kit[p.name] or kit[p.name:match("^[^-]+") or ""] or {}) do jobs[j] = (jobs[j] or 0) + 1 end
+  end
+  local js = {}
+  for _, j in ipairs({ "poison", "disease", "curse", "magic", "cc", "interrupt", "bres", "burst" }) do
+    js[#js + 1] = ("%s%s %d|r"):format((jobs[j] or 0) > 0 and C_OK or C_RED, JOB[j], jobs[j] or 0)
+  end
+  o[#o + 1] = "Utility (seen in your logs): " .. table.concat(js, ", ")
+  local med, n = ns.RaidGear and ns.RaidGear.Median(), 0
+  for _, p in ipairs(R.list) do if ns.RaidGear and ns.RaidGear.Get(p.name) then n = n + 1 end end
+  o[#o + 1] = med and ("Gear: item level %.1f (median of %d checked; all level-60 characters average 59.5)."):format(med, n)
+    or C_MUTED .. "Gear: no gear check yet (Raid Reports > Gear check, in the raid).|r"
+  -- last raid night: flasks and the damage dealers against their spec's public median (Raid Lab, D-268 / D-270)
+  local night = ns.RaidLab and ns.RaidLab.nights and ns.RaidLab.nights[1]
+  if night and night.players then
+    local fl, cnt, sum, nb = 0, 0, 0, 0
+    for _, x in ipairs(night.players) do
+      cnt = cnt + 1
+      if x.flask then fl = fl + 1 end
+      if x.role == "dps" and x.bench then sum = sum + x.bench; nb = nb + 1 end
+    end
+    o[#o + 1] = ("%s: %s%d of %d had a flask|r%s."):format(night.label, fl * 2 >= cnt and C_OK or C_RED, fl, cnt,
+      nb > 0 and ("; damage dealers at %d%% of their spec's public median"):format(math.floor(sum / nb + 0.5)) or "")
+  end
+  L[#L + 1] = table.concat(o, "\n")
+end
+
+local function leadBoss(L, b, R, noJobs)
+  local out = {}
+  for _, x in ipairs(compCheck(b, R)) do out[#out + 1] = (x.ok == nil and "|cff9e9ea8?|r " or x.ok and C_OK .. "OK|r " or C_RED .. "Fix|r ") .. x.text end -- nil = no verdict (D-336)
+  L[#L + 1] = table.concat(out, "\n")
+  if not noJobs then L[#L + 1] = C_LEAD .. "Who does what:|r\n" .. dash(assignText(b, R)) end
+  local hs = {}
+  for _, p in ipairs(R.healers) do hs[#hs + 1] = p.name end
+  if #hs > 0 then
+    local cds = {}
+    local plan, ranked = cdPlan(schedule(b, "healer", true), hs, b.key)
+    for _, e in ipairs(plan) do
+      if #cds < 5 then cds[#cds + 1] = ("%s %s: %s%s"):format(clock(e.at), e.name, e.cd, e.dmg10 and (" (your pulls: %d raid damage a second there)"):format(e.dmg10) or "") end
+    end
+    if #cds > 0 then L[#L + 1] = C_LEAD .. "Healer cooldowns (also on the fight card)" .. (ranked and ", on the hardest measured moments" or "") .. "; each healer at most every 2 min (assumed):|r\n" .. dash(cds) end
+  end
+end
+
+local function renderBoss(L, b)
+  local role, why = ns.RaidRole()
+  local lead = ns.RaidIsLead()
+  local c = RG.cues()[b.key] or {}
+  local s = lab(b.key)
+  if tab == "overview" then
+    if b.short then L[#L + 1] = b.short end
+    local rl = (b.roles or {})[role]
+    if rl and #rl > 0 then
+      L[#L + 1] = head(("Your job: %s (%s)"):format(ROLE_NAME[role], why))
+      L[#L + 1] = dash(rl)
+      local f = formRole()
+      local extra = f == "bear" and c.bear or f == "cat" and c.cat or (role == "tank" and c.bear) or (role == "melee" and c.cat)
+      if extra and #extra > 0 then L[#L + 1] = dash(extra) end
+    end
+    if role == "tank" and S.Get("raidDefCues") then -- D-286
+      local dl, swap = defPlanLines(b, 8)
+      if dl then
+        L[#L + 1] = head("Your defensives: when to press them")
+        L[#L + 1] = C_MUTED .. "Planned on the hits that hurt most, each a full cooldown apart" .. swap .. ". The timer bars call each one.|r"
+        L[#L + 1] = dash(dl)
+      end
+    end
+    if b.kills then L[#L + 1] = head("What kills people"); L[#L + 1] = C_RED .. b.kills .. "|r" end
+    if b.plan and #b.plan > 0 then
+      L[#L + 1] = head("How to kill it (whole raid)")
+      local steps = {}
+      for i, st in ipairs(b.plan) do steps[#steps + 1] = ("%d. %s"):format(i, st) end
+      L[#L + 1] = table.concat(steps, "\n")
+    end
+    local pots = paperPots(b)
+    if pots then L[#L + 1] = head("Bring for this boss"); L[#L + 1] = pots end
+    if s then
+      L[#L + 1] = head("Your progress")
+      L[#L + 1] = ("%d pulls, %d kill(s)%s%s.\n%s"):format(s.pulls, s.kills, s.best and (", best wipe " .. math.floor(s.best + 0.5) .. "%") or "",
+        s.killT and (", fastest kill " .. clock(s.killT)) or "", table.concat(s.trend or {}, " > "))
+      if s.improve and s.improve[1] then L[#L + 1] = C_ROLE .. "Fix first:|r " .. s.improve[1] end
+    end
+  elseif tab == "abilities" then
+    local list = abilitiesOf(b, role)
+    if #list == 0 then
+      L[#L + 1] = C_MUTED .. "No measured abilities yet: your logs have no pulls of this boss. Type /combatlog before the next pull.|r"
+    else
+      L[#L + 1] = C_MUTED .. ("Yours first (%s), most dangerous first; greyed = not your role. Edge: red = deadly, yellow = hurts, blue = light.|r"):format(ROLE_NAME[role])
+      L[#L + 1] = { cards = list }
+      if b.abilities and not b.timers and not b.cycle then
+        L[#L + 1] = C_MUTED .. "From the raid guides (checked against each other); your logs have no pulls yet, so no times. Type /combatlog before the first pull.|r"
+      end
+      if b.cycle and b.cycle.syncTip then L[#L + 1] = C_MUTED .. b.cycle.syncTip .. "|r" end
+    end
+  elseif tab == "timeline" then
+    local tl = timelineText(b, role, lead)
+    L[#L + 1] = head(("Timeline for you (%s)"):format(ROLE_NAME[role]))
+    L[#L + 1] = #tl > 0 and table.concat(tl, "\n") or "No timed abilities for your role."
+    L[#L + 1] = C_MUTED .. "Times are from the pull. \"estimated\" = it moves a few seconds; \"it drifts\" = after that time the bar shows a window, not an exact second.|r"
+  elseif tab == "map" then
+    local r = raid()
+    if #mapFloors() == 0 then
+      L[#L + 1] = ("No map yet. Go into %s once: the addon saves its floor maps when you get there (or when you target anything inside). "
+        .. "After that the map shows here from anywhere."):format(r.name)
+    else
+      local spots = ns.db and ns.db.bossSpot or {}
+      local probe = ns.db and ns.db.raidMapProbe
+      L[#L + 1] = { map = b.key }
+      if spots[b.key] then
+        L[#L + 1] = C_ROLE .. "Gold diamond|r = where you pulled " .. b.name .. ". Numbers = the boss order on the left."
+      elseif probe and probe.pos == false then
+        L[#L + 1] = C_MUTED .. "The game gives no position inside this raid, so bosses can't be marked. The map itself still shows.|r"
+      else
+        L[#L + 1] = C_MUTED .. b.name .. " gets its mark on the map at your next pull.|r"
+      end
+      local miss = {}
+      for _, o in ipairs(r.bosses) do if not spots[o.key] then miss[#miss + 1] = o.name end end
+      if #miss > 0 and #miss < #r.bosses then L[#L + 1] = C_MUTED .. "Not marked yet: " .. table.concat(miss, ", ") .. "|r" end
+    end
+
+  elseif tab == "lead" then
+    -- D-284 (user 2026-12-17: "more dummy level, kind of a runbook"): six blocks, always in this order (DESIGN.md section 8)
+    local k = b.lead
+    local R = roster()
+    if not lead then L[#L + 1] = C_MUTED .. "You are not the raid leader: this is what the leader says and checks.|r" end
+    if k and k.win then
+      L[#L + 1] = head("Win in one line")
+      L[#L + 1] = "|cffebebeb" .. k.win .. "|r"
+    end
+    if k and k.say then
+      L[#L + 1] = head("Say before the pull")
+      L[#L + 1] = C_MUTED .. "Read this aloud, word for word. About 30 seconds.|r\n\"" .. table.concat(k.say, "\n") .. "\""
+    end
+    if k and k.check then
+      local o = {}
+      for _, s in ipairs(k.check) do o[#o + 1] = "[ ] " .. s end
+      L[#L + 1] = head("Check before the pull")
+      L[#L + 1] = table.concat(o, "\n")
+    end
+    if k and k.jobs then
+      L[#L + 1] = head("Hand out jobs")
+      L[#L + 1] = dash(assignText(b, R))
+    end
+    if k and k.calls then
+      local o = {}
+      for _, c in ipairs(k.calls) do
+        o[#o + 1] = ("%s%s:|r say \"%s\"\n%sYou see %s. Why: %s.|r"):format(C_ROLE, c[1], c[3], C_MUTED, c[2], c[4])
+      end
+      L[#L + 1] = head("During the fight")
+      L[#L + 1] = table.concat(o, "\n")
+    end
+    if k and k.deaths then
+      local o = {}
+      for _, d in ipairs(k.deaths) do
+        o[#o + 1] = ("%s%s|r\nSay \"%s\". Fix next pull: %s."):format(C_RED, d[1], d[2], d[3])
+      end
+      L[#L + 1] = head("If people die")
+      L[#L + 1] = table.concat(o, "\n")
+    end
+    L[#L + 1] = head(SHUT .. "Comp check for " .. b.name)
+    leadBoss(L, b, R, true)
+    local any = false
+    for _, r in ipairs({ "tank", "healer", "melee", "ranged" }) do
+      if r ~= role and b.roles and b.roles[r] and #b.roles[r] > 0 then
+        if not any then L[#L + 1] = head(SHUT .. "Other roles' jobs"); any = true end
+        L[#L + 1] = ("%s%s:|r\n%s"):format(C_ROLE, ROLE_NAME[r], dash(b.roles[r]))
+      end
+    end
+    L[#L + 1] = head(SHUT .. "Target key order")
+    L[#L + 1] = table.concat((targetsFor(b)), " > ")
+      .. (b.unconfirmed and ("\n" .. C_MUTED .. "Real names unconfirmed. Fix them with \"/wraid bd targets " .. b.key .. " name1, name2\"|r") or "")
+    if b.note then L[#L + 1] = C_MUTED .. b.note .. "|r" end
+    pullsSection(L, b)
+    if not s and (ns.RaidReviewCount and ns.RaidReviewCount(b.key) or 0) == 0 then
+      L[#L + 1] = head("Your pulls"); L[#L + 1] = "No pulls of this boss in your logs yet. Type /combatlog before the next pull."
+    end
+  end
+end
+
+local function renderLead(L)
+  local r = raid()
+  local R = roster()
+  L[#L + 1] = head("Roster")
+  L[#L + 1] = ("Tanks (%d): %s\nHealers (%d): %s\nDamage (%d): %s"):format(#R.tanks, names(R.tanks), #R.healers, names(R.healers), #R.dps, names(R.dps))
+  strengthLines(L, R)
+  L[#L + 1] = head("Buff check")
+  L[#L + 1] = table.concat(buffLines(buffResult), "\n")
+  L[#L + 1] = head("Strategy for tonight (from your logs)")
+  local order = {}
+  for _, b in ipairs(r.bosses) do
+    local s = lab(b.key)
+    if s then order[#order + 1] = { b = b, s = s, rate = s.kills / math.max(1, s.pulls) } end
+  end
+  table.sort(order, function(x, y) return x.rate > y.rate end)
+  local o = {}
+  for _, x in ipairs(order) do
+    o[#o + 1] = ("- %s: %d kill(s) in %d pulls%s. Fix first: %s"):format(x.b.name, x.s.kills, x.s.pulls,
+      x.s.best and (", best wipe " .. math.floor(x.s.best + 0.5) .. "%") or "", (x.s.improve or {})[1] or "-")
+  end
+  L[#L + 1] = #o > 0 and ("Easiest first (kills per pull in your logs):\n" .. table.concat(o, "\n"))
+    or "No Raid Lab results yet: after a raid with /combatlog on, run tools\\raidlab\\raid-review.ps1."
+  for _, b in ipairs(r.bosses) do
+    L[#L + 1] = head(SHUT .. b.name .. ": comp check" .. (b.wing == "locked" and " (prison wing)" or ""))
+    leadBoss(L, b, R)
+  end
+end
+
+local function renderPrep(L)
+  L[#L + 1] = head("Buff check (your raid now)")
+  L[#L + 1] = table.concat(buffLines(buffResult), "\n")
+  local role = ns.RaidRole()
+  prepLines(L, role, nil)
+  local P = raid().prep
+  if P then
+    for _, r in ipairs({ "tank", "healer", "melee", "ranged" }) do
+      if r ~= role then L[#L + 1] = C_ROLE .. ROLE_NAME[r] .. ":|r\n" .. dash(P.use[r] or {}) end
+    end
+  end
+end
+
+-- page header (D-279): avatar, title, a grey line, and chips (short facts in small plates) instead of one grey meta line
+local function initials(name)
+  local w = {}
+  for word in tostring(name or "?"):gmatch("[%a']+") do
+    local l = word:lower()
+    if l ~= "the" and l ~= "of" then w[#w + 1] = word end
+  end
+  if #w >= 2 then return (w[1]:sub(1, 1) .. w[2]:sub(1, 1)):upper() end
+  return (w[1] or "?"):sub(1, 2)
+end
+local function bossIndex(key)
+  for i, b in ipairs(raid().bosses) do if b.key == key then return i end end
+end
+local function wingOf(r, key)
+  for _, w in ipairs(r.wings or {}) do if w.key == key then return w end end
+end
+local function killedThisWeek(key)
+  local k = key and ns.db and ns.db.raidKills and ns.db.raidKills[key]
+  return k and (time() - k) < 7 * 86400 and k or nil
+end
+local function setAvatar(av, pic, ini, npc) return ns.Style.SetAvatar(av, pic, ini, npc) end
+-- a boss's creature ID for its 3D headshot (D-280): the data's `npc`, else what the game learnt when you targeted it
+local function npcOf(key)
+  if ej.testNpc then return ej.testNpc end -- /wraid bd headtest
+  local b = key and ns.RaidBossByKey(key)
+  return (b and b.npc) or (key and ns.db and ns.db.bossNpc and ns.db.bossNpc[key]) or nil
+end
+local function setHeader(title, sub, chips, pic, ini, npc)
+  local h = win.head
+  local w = setAvatar(h.av, pic, ini, npc)
+  h.title:ClearAllPoints()
+  h.title:SetPoint("TOPLEFT", h, "TOPLEFT", w + 16, -6)
+  h.title:SetText(title)
+  h.sub:SetText(sub or "")
+  local x = w + 16
+  for i, c in ipairs(chips or {}) do
+    local ch = h.chips[i]
+    if not ch then ch = ns.Style.Chip(h); h.chips[i] = ch end
+    ns.Style.SetChip(ch, c[1], c[2])
+    ch:ClearAllPoints()
+    ch:SetPoint("TOPLEFT", h, "TOPLEFT", x, -46)
+    ch:Show()
+    x = x + ch:GetWidth() + 6
+  end
+  for i = #(chips or {}) + 1, #h.chips do h.chips[i]:Hide() end
+end
+
+local GOOD, BAD = { 0.38, 0.88, 0.38 }, { 1, 0.42, 0.36 }
+-- the reading pane starts under the tabs on a boss page, lower again while the practice-pull row is open (style v2: the
+-- row sits under the tabs instead of floating in its own box)
+local function placeScroll()
+  if not (win and scroll) then return end
+  local isBoss = selected and ns.RaidBossByKey(selected) ~= nil
+  local top = -168
+  if isBoss then top = (win.test and win.test:IsShown()) and -256 or -200 end
+  scroll:ClearAllPoints()
+  scroll:SetPoint("TOPLEFT", win, "TOPLEFT", PANE_X, top)
+  scroll:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -28, 14)
+end
+local function renderGuide(keepScroll)
+  local r = raid()
+  if not win or not r then return end
+  win:SetScale(uiScale() / 1.35) -- D-279: follows the raid size slider; 1.0 by default
+  local L = {}
+  local isBoss = selected and ns.RaidBossByKey(selected) ~= nil
+  if selected == "lead" then
+    renderLead(L)
+    local R = roster()
+    setHeader("Raid lead", raidLabel(r) .. (R.inRaid and "" or " - not in a raid: showing your party"),
+      { { ("%d players"):format(#R.list) }, { ("%d tanks"):format(#R.tanks) }, { ("%d healers"):format(#R.healers) }, { ("%d damage"):format(#R.dps) } },
+      nil, "RL")
+  elseif selected == "prep" then
+    renderPrep(L)
+    setHeader("Raid prep", raidLabel(r) .. " - buff check and what to bring", nil, nil, "RP")
+  elseif isBoss then
+    local b = ns.RaidBossByKey(selected)
+    renderBoss(L, b)
+    local s = lab(b.key)
+    local chips = { { ("%d tank%s"):format(b.tanks or 1, (b.tanks or 1) > 1 and "s" or "") } }
+    if b.enrage then chips[#chips + 1] = { (b.enrageSeen and "Berserk " .. clock(b.enrage) .. " in " .. b.enrageSeen) or ("Enrage " .. clock(b.enrage)) } end -- D-322
+    if b.shard then chips[#chips + 1] = { "Drops a Brooch shard" } end
+    local k = killedThisWeek(b.key)
+    if k then chips[#chips + 1] = { "Killed " .. date("%a %H:%M", k), GOOD }
+    elseif s and s.best then chips[#chips + 1] = { ("Best wipe %d%%"):format(math.floor(s.best + 0.5)), BAD } end
+    if s and s.killT then chips[#chips + 1] = { "Fastest kill " .. clock(s.killT) } end
+    local wg = wingOf(r, b.wing)
+    setHeader(b.name, ("Boss %d - %s"):format(bossIndex(b.key) or 0, wg and wg.name or b.wing or ""), chips, ej.portraits[b.key], initials(b.name), npcOf(b.key))
+  else
+    L[#L + 1] = r.intro and bullets(r.intro, ". ") or nil
+    local role, why = ns.RaidRole()
+    L[#L + 1] = head("You")
+    L[#L + 1] = ("Role: %s (%s)%s. Change it in Setup > Raid guide."):format(ROLE_NAME[role], why, ns.RaidIsLead() and " + raid lead" or "")
+    local have, n = {}, 0
+    if r.brooch then
+      L[#L + 1] = head("Brooch of the Wardens (opens the prison wing)")
+      L[#L + 1] = bullets(r.brooch, " > ")
+      have = ns.RaidBagNames(r.shardNames)
+      for _, sn in ipairs(r.shardNames) do if have[sn] then n = n + 1 end end
+      L[#L + 1] = ("Shards in your bags: %s%d / %d|r"):format(n == #r.shardNames and C_OK or C_RED, n, #r.shardNames)
+    end
+    L[#L + 1] = head(SHUT .. "Tips: the journal and the fight display")
+    L[#L + 1] = "- Pick a boss on the left. Its page has 5 tabs: Overview, Abilities, Timeline, Map, Lead & pulls.\n"
+      .. "- Practice pull (top right of a boss page) shows the fight display as in a real pull.\n"
+      .. "- In a fight, the NEXT box says what comes next; bars count down (red = under 5 s).\n"
+      .. (r.homeTips and ("- " .. table.concat(r.homeTips, "\n- ") .. "\n") -- D-320: the raid data's own tips
+        or "- No timer bars here until your logs measure the fights: the boss card and the Lead tab still work.\n")
+      .. "- After the raid: Raid Report.cmd reads your combat log (type /combatlog before the first pull)."
+    L[#L + 1] = head(SHUT .. "Sources")
+    L[#L + 1] = C_MUTED .. r.source .. (ns.RaidLab and ("\nRaid Lab: " .. ns.RaidLab.generated .. ", " .. ns.RaidLab.pulls .. " pulls") or "") .. "|r"
+    local kills = 0
+    for _, b in ipairs(r.bosses) do if killedThisWeek(b.key) then kills = kills + 1 end end
+    local chips = { { ("%d bosses"):format(#r.bosses) }, { ("%d / %d killed this week"):format(kills, #r.bosses), kills > 0 and GOOD or nil } }
+    if r.shardNames then chips[#chips + 1] = { ("Shards %d / %d"):format(n, #r.shardNames), n == #r.shardNames and GOOD or nil } end
+    setHeader(raidLabel(r), r.sub or "", chips, r.gameJournal and ej.button or nil, initials(r.name))
+  end
+  -- top bar: the raid's own pages; tabs only on boss pages, so the page starts higher elsewhere
+  for _, p in ipairs(win.pages) do ns.Style.SetSelected(p, (p.key == "home" and selected == nil) or p.key == selected) end
+  local ti = 1
+  for i, t in ipairs(win.tabs) do
+    t:SetShown(isBoss)
+    if t.key == tab then ti = i end
+  end
+  PanelTemplates_SetTab(win, ti) -- H22: the chosen tab gets the white text
+  ns.Style.SelectTab(win.tabs, ti) -- style v2: gold line under the chosen tab, as on the main panel
+  win.practiceBtn:SetShown(isBoss)
+  if not isBoss then win.test:Hide() end
+  placeScroll()
+  local keep = keepScroll and scroll:GetVerticalScroll() or 0
+  layout(L)
+  scroll:SetVerticalScroll(math.min(keep, scroll:GetVerticalScrollRange() or 0))
+  -- the boss list
+  local kills = 0
+  for _, btn in ipairs(list) do
+    local on = btn.key == selected
+    btn.sel:SetShown(on)
+    btn.plate:SetColorTexture(1, 1, 1, on and 0.08 or 0.035)
+    btn.name:SetTextColor(1, 1, 1, btn.grey and 0.75 or 1)
+    local k = killedThisWeek(btn.key)
+    if k then kills = kills + 1 end
+    local s = lab(btn.key)
+    if k then btn.status:SetText(C_OK .. "Killed this week|r")
+    elseif s and s.kills and s.kills > 0 then btn.status:SetText(("%d kill(s) in %d pulls"):format(s.kills, s.pulls))
+    elseif s and s.best then btn.status:SetText(("Best wipe %d%% · %d pulls"):format(math.floor(s.best + 0.5), s.pulls))
+    else btn.status:SetText("Not pulled yet") end
+    local w = setAvatar(btn.av, ej.portraits[btn.key], initials(btn.label), npcOf(btn.key))
+    btn.name:ClearAllPoints()
+    btn.name:SetPoint("TOPLEFT", btn.av, "TOPLEFT", w + 10, -4)
+  end
+  win.count:SetText(("%d / %d killed this week"):format(kills, #list))
+  if win.copy then win.copy:SetShown(isBoss or selected == "prep" or selected == "lead") end
+  if win.chat then local cb = isBoss and ns.RaidBossByKey(selected); win.chat:SetShown(cb and cb.chat ~= nil or false) end
+  if win.check then win.check:SetShown(selected == "prep" or selected == "lead") end
+end
+-- D-320: redraw once 0.1 s after the last call of a burst (a 20-player gear check called it 20 times), and say it when a
+-- page breaks (it was a silent pcall). The scroll position stays only when every call of the burst asked for it.
+local keepAll
+ns.RaidGuideRefresh = function(keep)
+  if not (win and win:IsShown()) then return end
+  if keepAll == nil then keepAll = keep and true or false else keepAll = keepAll and (keep and true or false) end
+  ns.Debounce("Raid Journal redraw", 0.1, function()
+    local k = keepAll
+    keepAll = nil
+    if win and win:IsShown() then renderGuide(k) end -- ns.Debounce prints an error
+  end)
+end
+
+local function makeAvatar(parent, size, picW, picH, font) return ns.Style.Avatar(parent, size, picW, picH, font) end
+
+-- boss list row (D-279, user: "hard to identify what is a boss"): number, avatar, name, status (killed / best wipe / not pulled)
+local ROW_H = 52
+local function bossRow(parent, y, b, idx, grey)
+  local St = ns.Style
+  local btn = CreateFrame("Button", nil, parent)
+  btn:SetSize(RAIL_W - 6, ROW_H)
+  btn:SetPoint("TOPLEFT", parent, "TOPLEFT", 0, -y)
+  btn.plate = btn:CreateTexture(nil, "BACKGROUND")
+  btn.plate:SetAllPoints(btn)
+  btn.plate:SetColorTexture(1, 1, 1, 0.035)
+  -- style v2 (mockup 2.1): the chosen boss sits in gold corner brackets (was a 3 px stripe); 2 px inside the row so the
+  -- list's scroll frame does not cut them
+  btn.sel = CreateFrame("Frame", nil, btn)
+  btn.sel:SetPoint("TOPLEFT", btn, "TOPLEFT", 2, -2)
+  btn.sel:SetPoint("BOTTOMRIGHT", btn, "BOTTOMRIGHT", -2, 2)
+  St.Brackets(btn.sel, St.GOLD, 10, 0)
+  btn.sel:Hide()
+  btn:SetScript("OnEnter", function(self) self.plate:SetColorTexture(St.GOLD[1], St.GOLD[2], St.GOLD[3], 0.1) end)
+  btn:SetScript("OnLeave", function(self) self.plate:SetColorTexture(1, 1, 1, self.sel:IsShown() and 0.08 or 0.035) end)
+  btn.num = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  btn.num:SetPoint("LEFT", btn, "LEFT", 10, 0)
+  btn.num:SetText(idx)
+  btn.num:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
+  btn.av = makeAvatar(btn, 40, 64, 32, "GameFontNormal")
+  btn.av:SetPoint("LEFT", btn, "LEFT", 26, 0)
+  btn.name = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  btn.name:SetJustifyH("LEFT")
+  btn.name:SetText(b.name)
+  btn.status = btn:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  btn.status:SetPoint("TOPLEFT", btn.name, "BOTTOMLEFT", 0, -5)
+  btn.status:SetJustifyH("LEFT")
+  btn.status:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
+  btn.key, btn.label, btn.grey = b.key, b.name, grey
+  btn:SetScript("OnClick", function() selected = b.key; tab = "overview"; win.test:Hide(); renderGuide() end)
+  list[#list + 1] = btn
+  return btn
+end
+
+-- the boss list for the active raid, grouped by wing (labels from the raid's data); D-293: rebuilt when the raid changes
+local listLabels = {}
+local function buildList()
+  local St = ns.Style
+  local r = raid()
+  for _, btn in ipairs(list) do btn:Hide() end
+  for _, fs in ipairs(listLabels) do fs:Hide() end
+  for i = #list, 1, -1 do list[i] = nil end
+  for i = #listLabels, 1, -1 do listLabels[i] = nil end
+  local y = 0
+  local groups = r.wings or { { key = nil, name = "" } }
+  for _, g in ipairs(groups) do
+    local first = true
+    for i, b in ipairs(r.bosses) do
+      if g.key == nil or b.wing == g.key then
+        if first and g.name ~= "" then
+          first = false
+          local fs = listChild:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+          fs:SetPoint("TOPLEFT", listChild, "TOPLEFT", 4, -(y + (y > 0 and 12 or 0)))
+          fs:SetText(g.name:upper() .. (g.note and ("  " .. C_MUTED .. g.note .. "|r") or ""))
+          fs:SetTextColor(St.GOLD[1], St.GOLD[2], St.GOLD[3])
+          listLabels[#listLabels + 1] = fs
+          y = y + (y > 0 and 12 or 0) + 20
+        end
+        bossRow(listChild, y, b, i, g.locked)
+        y = y + ROW_H + 4
+      end
+    end
+  end
+  listChild:SetHeight(y)
+  listScroll:SetVerticalScroll(0)
+  if win.SetTitle then win:SetTitle("Raid Journal - " .. raidLabel(r)) end
+  if win.raidBtn then win.raidBtn:SetValue(raidLabel(r)) end
+end
+-- called by setRaid: a new raid means a new list, and a page of the old raid can't stay open
+ns.RaidGuideRaidChanged = function()
+  if not win then return end
+  if selected and not (ns.RaidBossByKey(selected) and bossIndex(selected)) and selected ~= "lead" and selected ~= "prep" then selected = nil end
+  buildList()
+  if win:IsShown() then
+    local ok, err = pcall(renderGuide)
+    if not ok then ns.print("Raid Journal couldn't draw this page: " .. tostring(err)) end -- D-320: never silent
+  end
+end
+-- show raid k in the journal, kept as your pick (D-293); the dropdown and /wraid bd raid use it
+local function pickRaid(k)
+  if win and win.test then win.test:Hide() end
+  selected = nil
+  setRaid(k, true)
+end
+-- /wraid bd raid: the next raid in order
+local function nextRaid()
+  local keys, cur0, at = raidKeys(), raid(), 1
+  for i, k in ipairs(keys) do if ns.RaidData[k] == cur0 then at = i end end
+  pickRaid(keys[at % #keys + 1])
+end
+-- the raid dropdown's list: every raid with its size, the shown one marked
+local function raidItems()
+  local out, cur0 = {}, raid()
+  for _, k in ipairs(raidKeys()) do
+    local r = ns.RaidData[k]
+    if r then out[#out + 1] = { text = raidLabel(r), on = r == cur0, pick = function() pickRaid(k) end } end
+  end
+  return out
+end
+
+local function buildGuide()
+  if win then return end
+  local St = ns.Style
+  local r = raid()
+  win = CreateFrame("Frame", "WoWAssistantRaidGuide", UIParent, "PortraitFrameTemplate")
+  ns.Style.SkinWindow(win) -- D-276
+  win:SetSize(WIN_W, WIN_H)
+  win:SetPoint("CENTER")
+  win:SetFrameStrata("HIGH")
+  if win.SetTitle then win:SetTitle("Raid Journal - " .. raidLabel(r)) end
+  ns.MakeMovable(win, "raidguide")
+  table.insert(UISpecialFrames, "WoWAssistantRaidGuide")
+  -- top bar: the raid's own pages (D-279: they were rows in the boss list)
+  win.pages = {}
+  local px = 16
+  for _, p in ipairs({ { "home", "Overview" }, { "prep", "Prep" }, { "lead", "Raid lead" }, { "review", "Reports" } }) do
+    local b = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+    ns.Style.SkinButton(b) -- D-276
+    b:SetSize(#p[2] * 7 + 30, 24)
+    b:SetPoint("TOPLEFT", win, "TOPLEFT", px, -40)
+    b:SetText(p[2])
+    b.key = p[1]
+    b:SetScript("OnClick", function()
+      if p[1] == "review" then if ns.RaidReviewOpen then ns.RaidReviewOpen() end return end
+      selected = p[1] ~= "home" and p[1] or nil
+      win.test:Hide()
+      renderGuide()
+    end)
+    px = px + b:GetWidth() + 6
+    win.pages[#win.pages + 1] = b
+  end
+  -- which raid the journal shows: a dropdown of every raid with its size (user 2026-12-18; was a toggle, D-293)
+  win.raidBtn = St.Dropdown(win, 240, "Raid", raidItems)
+  win.raidBtn:SetPoint("TOPRIGHT", win, "TOPRIGHT", -24, -40)
+  win.raidBtn:SetValue(raidLabel(r))
+  win.raidBtn:HookScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:SetText("Choose a raid")
+    GameTooltip:AddLine("Inside a raid the journal opens on that raid by itself.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  win.raidBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
+  win.raidBtn:SetShown(#raidKeys() > 1)
+  -- the reading pane: a faint lift on the charcoal window
+  local pane = win:CreateTexture(nil, "BACKGROUND")
+  pane:SetColorTexture(1, 1, 1, 0.03)
+  pane:SetPoint("TOPLEFT", win, "TOPLEFT", PANE_X - 12, -76)
+  pane:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -12, 8)
+  -- boss list: a header with the count, then the bosses grouped by wing (labels from the raid's data)
+  local railHead = win:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  railHead:SetPoint("TOPLEFT", win, "TOPLEFT", 16, -84)
+  railHead:SetText("BOSSES")
+  railHead:SetTextColor(St.GOLD[1], St.GOLD[2], St.GOLD[3])
+  win.count = win:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.count:SetPoint("TOPRIGHT", win, "TOPLEFT", RAIL_W + 8, -86)
+  win.count:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
+  listScroll = CreateFrame("ScrollFrame", nil, win)
+  listScroll:SetPoint("TOPLEFT", win, "TOPLEFT", 14, -108)
+  listScroll:SetPoint("BOTTOMLEFT", win, "BOTTOMLEFT", 14, 12)
+  listScroll:SetWidth(RAIL_W)
+  listScroll:EnableMouseWheel(true)
+  listScroll:SetScript("OnMouseWheel", function(self, d)
+    self:SetVerticalScroll(math.max(0, math.min(self:GetVerticalScrollRange(), self:GetVerticalScroll() - d * (ROW_H + 4))))
+  end)
+  listChild = CreateFrame("Frame", nil, listScroll)
+  listChild:SetSize(RAIL_W, 1)
+  listScroll:SetScrollChild(listChild)
+  ns.Style.ScrollBar(listScroll, win) -- slim scroll bar (D-350)
+  buildList()
+  -- page header: avatar, title, grey line, chips; buttons on the right
+  win.head = CreateFrame("Frame", nil, win)
+  win.head:SetPoint("TOPLEFT", win, "TOPLEFT", PANE_X, -84)
+  win.head:SetSize(PANE_W, 70)
+  win.head.chips = {}
+  win.head.av = makeAvatar(win.head, 64, 112, 56, "GameFontNormalLarge")
+  win.head.av:SetPoint("TOPLEFT", win.head, "TOPLEFT", 0, 0)
+  win.head.title = win.head:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  win.head.title:SetTextColor(St.GOLD[1], St.GOLD[2], St.GOLD[3])
+  win.head.sub = win.head:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.head.sub:SetPoint("TOPLEFT", win.head.title, "BOTTOMLEFT", 0, -5)
+  win.head.sub:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
+  -- style v2 (mockup 2.1): the boss page tabs are real kit tabs (PanelTabButtonTemplate + SkinTab, H22 / H194), the
+  -- chosen one with the gold line (St.SelectTab), as on the main panel; they were skinned buttons. The template collects
+  -- them in win.Tabs; PanelTemplates_SetNumTabs lines each up after the one before.
+  win.tabs = {}
+  for i, t in ipairs(TABS) do
+    local b = CreateFrame("Button", nil, win, "PanelTabButtonTemplate")
+    ns.Style.SkinTab(b) -- D-276
+    b:SetText(t[2])
+    PanelTemplates_TabResize(b, 0)
+    b:SetHeight(32) -- the plate inside it is 24 tall (SkinTab insets 4 top and bottom)
+    if i == 1 then b:SetPoint("TOPLEFT", win, "TOPLEFT", PANE_X - 2, -162) end
+    b.key = t[1]
+    b:SetScript("OnClick", function() tab = t[1]; renderGuide() end)
+    b:Hide()
+    win.tabs[#win.tabs + 1] = b
+  end
+  PanelTemplates_SetNumTabs(win, #win.tabs)
+  win.copy = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+  ns.Style.SkinButton(win.copy) -- D-276
+  win.copy:SetSize(120, 22)
+  win.copy:SetPoint("TOPRIGHT", win, "TOPRIGHT", -24, -84)
+  win.copy:SetText("Full plan")
+  win.copy:SetScript("OnClick", function()
+    local b = selected and ns.RaidBossByKey(selected)
+    if b then ns.RaidCopyBox(b.name .. ": plan + who does what", planText(b, roster()))
+    elseif selected == "prep" or selected == "lead" then ns.RaidCopyBox("Buff check", ns.RaidBuffText()) end
+  end)
+  win.copy:Hide()
+  -- short raid chat text: one line for everyone, one per role (user 2026-12-22)
+  win.chat = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+  ns.Style.SkinButton(win.chat) -- D-276
+  win.chat:SetSize(100, 22)
+  win.chat:SetPoint("TOPRIGHT", win.copy, "TOPLEFT", -6, 0)
+  win.chat:SetText("Raid chat")
+  win.chat:SetScript("OnClick", function()
+    local b = selected and ns.RaidBossByKey(selected)
+    local t = b and RG.chatText(b)
+    if t then ns.RaidCopyBox(b.name .. ": raid chat (one line each)", t) end
+  end)
+  win.chat:Hide()
+  win.check = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+  ns.Style.SkinButton(win.check) -- D-276
+  win.check:SetSize(100, 22)
+  win.check:SetPoint("TOPRIGHT", win.copy, "BOTTOMRIGHT", 0, -6)
+  win.check:SetText("Buff check")
+  win.check:SetScript("OnClick", function() buffCheck(); renderGuide(true) end)
+  win.check:Hide()
+  -- practice pull (D-272) behind one button on a boss page: a small panel with the role buttons opens under it
+  win.practiceBtn = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+  ns.Style.SkinButton(win.practiceBtn) -- D-276
+  win.practiceBtn:SetSize(120, 22)
+  win.practiceBtn:SetPoint("TOPRIGHT", win.copy, "BOTTOMRIGHT", 0, -6)
+  win.practiceBtn:SetText("Practice pull")
+  -- style v2 (mockup 2.1): the practice choices are a plain row of buttons under the tabs (no box of their own); the
+  -- reading pane moves down while the row is open (placeScroll)
+  win.test = CreateFrame("Frame", nil, win)
+  win.test:SetSize(PANE_W, 40)
+  win.test:SetPoint("TOPLEFT", win, "TOPLEFT", PANE_X, -200)
+  win.test:SetScript("OnShow", placeScroll)
+  win.test:SetScript("OnHide", placeScroll)
+  win.practiceBtn:SetScript("OnClick", function() win.test:SetShown(not win.test:IsShown()) end)
+  win.test.label = win.test:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  win.test.label:SetPoint("LEFT", win.test, "TOPLEFT", 0, -11)
+  win.test.label:SetText("Practice pull as:")
+  local prev = win.test.label
+  win.test.lead = ns.RaidIsLead()
+  local function go(role)
+    local b = selected and ns.RaidBossByKey(selected)
+    if not b then return end
+    win.test:Hide()
+    win:Hide()
+    ns.RaidTestFight(b, role, win.test.lead)
+  end
+  for _, rr in ipairs({ "tank", "healer", "melee", "ranged" }) do
+    local btn = CreateFrame("Button", nil, win.test, "UIPanelButtonTemplate")
+    ns.Style.SkinButton(btn) -- D-276
+    btn:SetSize(64, 22)
+    btn:SetPoint("LEFT", prev, "RIGHT", 8, 0)
+    btn:SetText(ROLE_NAME[rr])
+    btn:SetScript("OnClick", function() go(rr) end)
+    prev = btn
+  end
+  local lb = CreateFrame("Button", nil, win.test, "UIPanelButtonTemplate")
+  ns.Style.SkinButton(lb) -- D-276
+  lb:SetSize(70, 22)
+  lb:SetPoint("LEFT", prev, "RIGHT", 16, 0)
+  local function leadText() lb:SetText(win.test.lead and "Lead: on" or "Lead: off") end
+  leadText()
+  lb:SetScript("OnClick", function() win.test.lead = not win.test.lead; leadText() end)
+  win.test.hint = win.test:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.test.hint:SetPoint("TOPLEFT", win.test, "TOPLEFT", 0, -26)
+  win.test.hint:SetWidth(PANE_W)
+  win.test.hint:SetJustifyH("LEFT")
+  win.test.hint:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
+  win.test.hint:SetText("Shows the fight display as in a real pull. Target any mob to see the health bar.")
+  win.test:Hide()
+  scroll = CreateFrame("ScrollFrame", nil, win)
+  scroll:SetPoint("TOPLEFT", win, "TOPLEFT", PANE_X, -168)
+  scroll:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -28, 14)
+  scroll:EnableMouseWheel(true)
+  scroll:SetScript("OnMouseWheel", function(self, d)
+    self:SetVerticalScroll(math.max(0, math.min(self:GetVerticalScrollRange(), self:GetVerticalScroll() - d * 40)))
+  end)
+  inner = CreateFrame("Frame", nil, scroll)
+  inner:SetSize(PANE_W, 1)
+  scroll:SetScrollChild(inner)
+  ns.Style.ScrollBar(scroll, win, 6) -- slim scroll bar (D-350)
+end
+
+function ns.RaidGuideOpen(key)
+  if not raid() then return end
+  if key then -- D-293: a boss of another raid opens that raid
+    for _, kr in ipairs(eachRaid()) do
+      for _, b in ipairs(kr[2].bosses) do if b.key == key then setRaid(kr[1]) end end
+    end
+  elseif not win then
+    inRaidZone() -- first open inside a raid: that raid
+  end
+  buildGuide()
+  local ok0, err0 = pcall(ejLoad)
+  if not ok0 then ns.print("Raid Journal: couldn't read the game's journal: " .. tostring(err0)) end
+  win:SetScale(uiScale() / 1.35) -- D-279: the journal is 1.0 at the default raid size (was 1.35)
+  if key ~= selected then tab = "overview" end
+  selected = key
+  win:Show()
+  local ok, err = pcall(renderGuide)
+  if not ok then ns.print("Raid Journal couldn't draw this page: " .. tostring(err)) end
+end
+function ns.RaidGuideToggle()
+  if win and win:IsShown() then win:Hide() else ns.RaidGuideOpen() end
+end
+
+if ns.API.AddMinimapButton then
+  ns.API.AddMinimapButton({
+    key = "raidjournal", title = "WoWA Raid: Raid Journal", angle = 200,
+    icon = function()
+      local img = ns.db and ns.db.bdButtonImage
+      if img then return img end
+      return safe(C_Spell.GetSpellTexture, 1302623)
+    end,
+    lines = { "Left-click: Raid Journal (your job, raid lead, timeline, your pulls)",
+      "Right-click: the boss card (target a boss first)", "Shift-click: Raid Reports (every raid night, per boss)",
+      "Ctrl-click: WoWA Raid setup" },
+    onClick = function(mouse)
+      if IsShiftKeyDown() and ns.RaidReportsToggle then ns.RaidReportsToggle(); return end
+      if IsControlKeyDown() and ns.SettingsToggle then ns.SettingsToggle(); return end -- D-351 (IsControlKeyDown: H231)
+      if mouse == "RightButton" then
+        local b = findBoss(plain(safe(UnitName, "target"))) or RG.cur()
+        if b and not InCombatLockdown() then showCard(b, true) else ns.RaidGuideOpen(b and b.key) end
+        return
+      end
+      ns.RaidGuideToggle()
+    end,
+  })
+end
+
+
+RG.buffCheck, RG.ejLoad, RG.nextRaid, RG.ej = buffCheck, ejLoad, nextRaid, ej
+function RG.selected() return selected end

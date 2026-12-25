@@ -1,0 +1,29 @@
+## Interface: 16001
+## Title: WoWA Raid - Core
+## Notes: The raid assistant itself. Loaded by WoWA Raid when your guild is on its list; keep both turned on.
+## Author: osbel
+## Version: 1.1.1
+## Dependencies: WoWARaid
+## LoadOnDemand: 1
+## SavedVariables: WoWARaidDB
+
+Core.lua
+Style.lua
+Helpers.lua
+Settings.lua
+Minimap.lua
+RaidHelper.lua
+RaidRegistry.lua
+Data\BarrowDeeps.lua
+Data\HyjalSummit.lua
+Data\RaidLab.lua
+Data\FightSim.lua
+RaidBoss.lua
+RaidGuide.lua
+RaidTimers.lua
+RaidLead.lua
+RaidJournal.lua
+RaidGear.lua
+RaidReview.lua
+CommsTest.lua
+Data\Classes.lua
