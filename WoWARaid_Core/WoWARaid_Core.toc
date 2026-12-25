@@ -2,7 +2,7 @@
 ## Title: WoWA Raid - Core
 ## Notes: The raid assistant itself. Loaded by WoWA Raid when your guild is on its list; keep both turned on.
 ## Author: osbel
-## Version: 1.5.0
+## Version: 1.6.0
 ## Dependencies: WoWARaid
 ## LoadOnDemand: 1
 ## SavedVariables: WoWARaidDB
@@ -28,4 +28,5 @@ RaidReview.lua
 CommsTest.lua
 Assign.lua
 Version.lua
+PullLog.lua
 Data\Classes.lua

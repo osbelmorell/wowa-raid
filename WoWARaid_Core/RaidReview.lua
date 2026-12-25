@@ -1345,6 +1345,10 @@ local function finish()
   ns.db.raidPulls = ns.db.raidPulls or {}
   table.insert(ns.db.raidPulls, rec)
   while #ns.db.raidPulls > keep() do table.remove(ns.db.raidPulls, 1) end
+  if ns.PullLog then -- D-361: pull log, your death line, the wipe card
+    local okP, errP = pcall(ns.PullLog.OnPull, rec)
+    if not okP then ns.print("pull log error: " .. tostring(errP)) end
+  end
   if ns.RaidGuideRefresh then ns.RaidGuideRefresh() end
   if not ns.RaidSet or ns.RaidSet.Get("raidReview") then ns.RaidReviewOpen(#ns.db.raidPulls) end
 end

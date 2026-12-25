@@ -31,6 +31,12 @@ function ns.RaidSync()
   local c = fight.boss.cycle
   if not c then return end
   local now = GetTime() - fight.t0
+  -- D-361: how far off the bars were, for the wipe card: the press against the nearest loop bar (+ = the boss was late)
+  local near
+  for _, e in ipairs(fight.events) do
+    if e.cyc and e.at then local d = now - e.at; if not near or math.abs(d) < math.abs(near) then near = d end end
+  end
+  if near and ns.db and ns.db.raidLastPull then ns.db.raidLastPull.drift, ns.db.raidLastPull.syncName = near, c.sync end
   local keep, used = {}, {}
   for _, e in ipairs(fight.events) do
     if e.def and e.done and not e.skipped then used[e.def] = math.max(used[e.def] or 0, e.at) end
