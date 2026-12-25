@@ -857,7 +857,8 @@ local function renderHelp(L)
   L[#L + 1] = "- Open Setup at the top of this window. Your role, raid lead mode, bars, scale, windows and the minimap button live there.\n"
     .. "- Lock windows in Setup > Windows so nothing moves by accident."
   L[#L + 1] = head(SHUT .. "Raid assignments: how they work")
-  L[#L + 1] = "- The raid lead opens Assignments, presses Fill from group, writes a spot per player and presses Send to group.\n"
+  L[#L + 1] = "- Assignments are per boss: one text for each. The raid lead opens Assignments, picks the boss, presses Example from logs (or Fill from group), checks the spots and presses Send to group.\n"
+    .. "- Try it alone first: Test mode (top right of Raid assignments) sends only to you.\n"
     .. "- You get a card with your lines and an Accept button. The lead sees who accepted.\n"
     .. "- In a fight, or when the game blocks addon messages, the lead copies the text to Discord: paste it in Assignments and press Use these."
   L[#L + 1] = head(SHUT .. "Who can use it")

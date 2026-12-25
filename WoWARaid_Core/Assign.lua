@@ -126,6 +126,31 @@ local test = false
 local FAKE = { "Ironhide", "Stonewall", "Mendwell", "Lightbloom", "Swiftblade", "Shadowfang", "Frostcall", "Emberwick", "Wildshot" }
 function A.TestOn() return test end
 
+-- the roster of your last logged raid night (Raid Lab, Data\RaidLab.lua): { name, cls, role }, and the night's label
+local function logRoster()
+  local night = ns.RaidLab and ns.RaidLab.nights and ns.RaidLab.nights[1]
+  if not night or not night.players then return nil end
+  local out, seen = {}, {}
+  for _, pl in ipairs(night.players) do
+    if pl.name and not seen[pl.name] then
+      seen[pl.name] = true
+      out[#out + 1] = { name = pl.name, cls = pl.cls or "", role = pl.role or "dps" }
+    end
+  end
+  if #out == 0 then return nil end
+  return out, night.label
+end
+A.LogRoster = logRoster
+
+-- test mode's pretend raiders: the players of your last logged raid (not you), else made-up names
+local function pretendNames()
+  local R, out = logRoster(), {}
+  local me = lower(myName())
+  for _, pl in ipairs(R or {}) do if lower(pl.name) ~= me then out[#out + 1] = pl.name end end
+  if #out < 3 then return FAKE end
+  return out
+end
+
 local function held() return ns.db and ns.db.assignHeld end
 
 local function setHeld(text, from)
@@ -217,9 +242,10 @@ local function onMessage(text, chType, sender)
         ns.print(same and ("test: your assignments came back intact (%d part%s), so sending works."):format(box.n, box.n > 1 and "s" or "")
           or "test: the text came back changed. Copy it for Discord instead and tell the addon author.")
         local ver = lastSent.ver
-        for i = 1, 7 do
+        local pn = pretendNames() -- all but the last 2 accept, so the waiting list shows too
+        for i = 1, math.max(1, #pn - 2) do
           C_Timer.After(0.8 + i * 0.7, function()
-            if test and lastSent and lastSent.ver == ver then acks[FAKE[i]] = ver; if A.Refresh then A.Refresh() end end
+            if test and lastSent and lastSent.ver == ver then acks[pn[i]] = ver; if A.Refresh then A.Refresh() end end
           end)
         end
       end
@@ -245,7 +271,7 @@ local function groupNames()
   local function add(n) n = short(plain(n)); if n and not seen[n] then seen[n] = true; out[#out + 1] = n end end
   add(safe(UnitName, "player"))
   if test then
-    for _, n in ipairs(FAKE) do add(n) end
+    for _, n in ipairs(pretendNames()) do add(n) end
     return out
   end
   local raid = safe(UnitExists, "raid1")
@@ -299,6 +325,75 @@ function A.Sample()
   }, "\n")
 end
 
+
+-- An example for one boss, from what we already have (D-360): the players of your last logged raid night (Raid Lab) in
+-- their logged roles, and the boss's jobs, win line and tank / healer pairs from the Raid Journal's Lead tab (Data\*.lua).
+-- Melee or ranged is guessed from the class (Shaman / Druid damage could be either: check them).
+local MELEE_CLS = { ROGUE = true, WARRIOR = true, PALADIN = true }
+local RANGED_CLS = { HUNTER = true, MAGE = true, WARLOCK = true, PRIEST = true }
+function A.Example(key)
+  local b = key and ns.RaidBossByKey(key)
+  if not b then return nil, "Pick a boss first." end
+  local R, label = logRoster()
+  if not R then return nil, "No raid in your logs yet: after a raid with /combatlog on, run Raid Report.cmd." end
+  local job = {}
+  for _, j in ipairs(b.lead and b.lead.jobs or {}) do job[j[1]] = j[2] end
+  local tanks, heals, dps, inRoster = {}, {}, {}, {}
+  for _, pl in ipairs(R) do
+    inRoster[pl.name] = true
+    if pl.role == "tank" then tanks[#tanks + 1] = pl
+    elseif pl.role == "healer" then heals[#heals + 1] = pl
+    else dps[#dps + 1] = pl end
+  end
+  local L = { ("Assignments: %s v1"):format(b.name) }
+  for i, pl in ipairs(tanks) do
+    L[#L + 1] = ("T%d %s: %s"):format(i, pl.name, job["Tank " .. i]
+      or (i == 1 and "tank the boss" or "off-tank: stay ready to taunt if T1 dies"))
+  end
+  for i, pl in ipairs(heals) do
+    L[#L + 1] = ("H%d %s: %s"):format(i, pl.name, job["Healer " .. i] or (i == 1 and "heal the tanks" or "heal the raid"))
+  end
+  local m, r, d = 0, 0, 0
+  for _, pl in ipairs(dps) do
+    local melee = MELEE_CLS[pl.cls] or (not RANGED_CLS[pl.cls] and not job.Ranged and job.Melee ~= nil)
+    if melee and job.Melee then m = m + 1; L[#L + 1] = ("M%d %s: %s"):format(m, pl.name, job.Melee)
+    elseif not melee and job.Ranged then r = r + 1; L[#L + 1] = ("R%d %s: %s"):format(r, pl.name, job.Ranged)
+    else d = d + 1; L[#L + 1] = ("DPS%d %s: full damage on %s"):format(d, pl.name, b.name) end
+  end
+  if job.Curers then -- the players who cured poison or disease in your logs (Raid Lab), if they were there that night
+    local c = 0
+    for _, cu in ipairs(ns.RaidLab.cures or {}) do
+      if inRoster[cu.name] then c = c + 1; L[#L + 1] = ("Cure%d %s: %s (%s)"):format(c, cu.name, job.Curers, cu.spells or "cure") end
+    end
+  end
+  if b.lead and b.lead.win then L[#L + 1] = "all: " .. b.lead.win end
+  if #tanks >= 2 then
+    L[#L + 1] = job["Tank 2"] and "if T2 dies: T1 tanks alone, no more swaps" or "if T1 dies: T2 taunts the boss"
+  end
+  if #heals >= 2 then L[#L + 1] = "if H1 dies: H2 heals the tanks first" end
+  L[#L + 1] = ("# Example from your logs: the players of %s in their logged roles, jobs from the Raid Journal's Lead tab."):format(label or "your last raid")
+  L[#L + 1] = "# Melee / ranged is guessed from the class: check Shaman and Druid damage dealers. Lines starting with # stay with you."
+  return table.concat(L, "\n")
+end
+
+-- the bosses with a Lead tab, every raid, for the boss menu: { key, name, raid }
+function A.Bosses()
+  local out = {}
+  for _, k in ipairs(ns.RaidOrder or {}) do
+    local r = ns.RaidData and ns.RaidData[k]
+    for _, b in ipairs(r and r.bosses or {}) do
+      if b.lead and b.lead.jobs then out[#out + 1] = { key = b.key, name = b.name, raid = r.name } end
+    end
+  end
+  return out
+end
+
+-- the boss key for a name in a header ("Amethrax" -> "amethrax")
+function A.KeyFor(name)
+  local n = lower(trim(name or ""))
+  for _, x in ipairs(A.Bosses()) do if lower(x.name) == n then return x.key end end
+end
+
 safe(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("CHAT_MSG_ADDON")
@@ -325,19 +420,18 @@ local function buildWindow()
   local St = ns.Style
   win = CreateFrame("Frame", "WoWAssistantRaidAssign", UIParent, "PortraitFrameTemplate")
   ns.Style.SkinWindow(win)
-  win:SetSize(560, 490)
+  win:SetSize(600, 530)
   win:SetPoint("CENTER", UIParent, "CENTER", 0, 40)
   win:SetFrameStrata("HIGH")
   if win.SetTitle then win:SetTitle("Raid assignments") end
   ns.MakeMovable(win, "raidassign")
   table.insert(UISpecialFrames, "WoWAssistantRaidAssign")
 
-  win.head = St.Headline(win, 560 - 24 - 124)
+  win.head = St.Headline(win, 600 - 24 - 124)
   win.head:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -36)
-  win.head:SetText("Write who does what, send it to the group, and see who accepted.")
 
   local well = CreateFrame("Frame", nil, win)
-  well:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -68)
+  well:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -100)
   well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, 108)
   win.well = well
   well.tex = well:CreateTexture(nil, "BACKGROUND")
@@ -354,10 +448,10 @@ local function buildWindow()
   local eb = CreateFrame("EditBox", nil, sf)
   eb:SetMultiLine(true)
   eb:SetFontObject("GameFontHighlight")
-  eb:SetWidth(560 - 28 - 16)
+  eb:SetWidth(600 - 28 - 16)
   eb:SetAutoFocus(false)
   eb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
-  eb:SetScript("OnTextChanged", function(self, user) if user and ns.db then ns.db.assignDraft = self:GetText() end end) -- not-a-setting: your draft
+  eb:SetScript("OnTextChanged", function(self, user) if user then win.saveDraft(self:GetText()) end end)
   eb:HookScript("OnEditFocusGained", function() St.Tint(well.edges, St.GOLD[1], St.GOLD[2], St.GOLD[3], 0.9) end)
   eb:HookScript("OnEditFocusLost", function() St.Tint(well.edges, St.EDGE_BTN[1], St.EDGE_BTN[2], St.EDGE_BTN[3], St.EDGE_BTN[4]) end)
   sf:SetScrollChild(eb)
@@ -389,15 +483,65 @@ local function buildWindow()
     b:SetScript("OnLeave", function() GameTooltip_Hide() end)
     return b
   end
+  -- one text per boss (D-360): the boss menu shows which boss the text is for; each boss keeps its own text
+  win.saveDraft = function(text)
+    if not ns.db then return end
+    ns.db.assignDraft = text -- not-a-setting: your draft
+    local p = A.Parse(text)
+    if p.boss then
+      ns.db.assignDrafts = ns.db.assignDrafts or {} -- not-a-setting: your text per boss
+      ns.db.assignDrafts[lower(p.boss)] = text
+    end
+    if win.boss then win.boss:SetValue(p.boss and ("Boss: " .. p.boss) or "Pick a boss") end
+  end
+  local function setText(text) eb:SetText(text); win.saveDraft(text) end
+  local function bossItems()
+    local cur = lower(A.Parse(eb:GetText()).boss or "")
+    local out = {}
+    for _, x in ipairs(A.Bosses()) do
+      out[#out + 1] = { text = x.raid .. ": " .. x.name, on = lower(x.name) == cur, pick = function()
+        local saved = ns.db and ns.db.assignDrafts and ns.db.assignDrafts[lower(x.name)]
+        if saved then
+          setText(saved)
+          setStatus(x.name .. ": your saved text. Example from logs starts it over.")
+        else
+          local ex, err = A.Example(x.key)
+          setText(ex or A.Template(x.name))
+          setStatus(ex and (x.name .. ": example from your logs. Check the names and spots, then Send to group.") or err, not ex)
+        end
+      end }
+    end
+    return out
+  end
+  win.boss = St.Dropdown(win, 250, "One text per boss", bossItems)
+  win.boss:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -66)
+  win.boss:HookScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:SetText("Which boss")
+    GameTooltip:AddLine("Assignments are per boss: one text for each. Pick a boss to see its text, or an example from your logs.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  win.boss:HookScript("OnLeave", function() GameTooltip_Hide() end)
+  local exBtn = button("Example from logs", 140, 0, "Starts this boss's text over: the players of your last logged raid in their roles, and the jobs from the Raid Journal's Lead tab.", function()
+    local key = A.KeyFor(A.Parse(eb:GetText()).boss)
+    if not key then setStatus("Pick a boss first (the menu on the left).", true) return end
+    local ex, err = A.Example(key)
+    if not ex then setStatus(err, true) return end
+    setText(ex)
+    setStatus("Example from your logs loaded. Check the names and spots, then Send to group.")
+  end)
+  exBtn:ClearAllPoints()
+  exBtn:SetPoint("LEFT", win.boss, "RIGHT", 8, 0)
+  exBtn:SetHeight(24)
+
   button("Fill from group", 120, 12, "Starts a text with one line per group member. Replace each SPOT with their spot.", function()
     local cur = A.Parse(eb:GetText())
-    eb:SetText(A.Template(cur.boss))
-    ns.db.assignDraft = eb:GetText() -- not-a-setting: your draft
+    setText(A.Template(cur.boss))
     setStatus("Filled from your group. Replace each SPOT with a spot.")
   end)
   button("Send to group", 120, 140, "Sends the text to everyone in your group with WoWA Raid. A changed text sent again gets the next version.", function()
     local text, msg = A.Send(eb:GetText())
-    if text then eb:SetText(text); ns.db.assignDraft = text end -- not-a-setting: your draft
+    if text then setText(text) end
     setStatus(msg, not text)
     A.Refresh()
   end)
@@ -433,7 +577,10 @@ local function buildWindow()
   win.toggleTest = function()
     A.SetTest(not test)
     if test then
-      if not (eb:GetText():find("Test boss", 1, true)) then eb:SetText(A.Sample()) end
+      if A.Parse(eb:GetText()).err then
+        local first = A.Bosses()[1]
+        setText((first and A.Example(first.key)) or A.Sample())
+      end
       setStatus("Test mode on. Press Send to group: it goes only to you. Then Preview card.")
     else
       setStatus("Test mode off. Sends go to your real group again.")
@@ -444,8 +591,6 @@ local function buildWindow()
   win.testRow = {}
   local tx = 12
   for _, d in ipairs({
-    { "Load example", 110, "Puts a full example for the pretend raid in the box (you are T1).", function()
-      eb:SetText(A.Sample()); setStatus("Example loaded. Change anything, then Send to group.") end },
     { "Preview card", 110, "Shows the card as each raider sees it. Press again for the next raider.", function()
       local msg, err = previewNext(eb:GetText()); setStatus(msg or err, not msg) end },
     { "Pretend I got it", 130, "Acts as if a raid lead sent you the text: your card opens with Accept, as a raider sees it.", function()
@@ -471,8 +616,8 @@ function A.Layout()
   win.testBtn:SetText(test and "Test mode: ON" or "Test mode: off")
   for _, b in ipairs(win.testRow) do b:SetShown(test) end
   win.well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, test and 136 or 108)
-  win.head:SetText(test and "Test mode: a pretend raid of 10. Sends go only to you; nothing reaches other players."
-    or "Write who does what, send it to the group, and see who accepted.")
+  win.head:SetText(test and "Test mode: pretend raid, sends go only to you."
+    or "1 Pick a boss · 2 Check who does what · 3 Send · 4 Raiders accept")
 end
 
 -- preview (test mode): show the card as another player sees it, from the text in the window
@@ -592,7 +737,9 @@ function A.Open()
   buildWindow()
   local h = held()
   local d = ns.db and ns.db.assignDraft
-  win.eb:SetText((test and ((d and d:find("Test boss", 1, true) and d) or A.Sample())) or (ns.db and ns.db.assignDraft) or (h and h.text) or A.Template())
+  local t = d or (h and h.text) or A.Template()
+  win.eb:SetText(t)
+  win.saveDraft(t)
   A.Layout()
   setStatus("")
   win:Show()
