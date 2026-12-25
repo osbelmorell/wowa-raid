@@ -119,6 +119,13 @@ local lastSent        -- lead side: { boss, ver, text }
 local incoming = {}   -- sender .. id -> { n, got = {}, count }
 local sendSeq = 0
 
+-- Test mode (D-359): a pretend raid of 10 (you + 9 made-up names). Sends go to yourself only (a real addon message
+-- whispered to your own character, H232), so the send / receive path is the real one; 7 of the 9 pretend raiders accept
+-- a moment later and 2 stay "waiting". Nothing reaches other players. Off after /reload.
+local test = false
+local FAKE = { "Ironhide", "Stonewall", "Mendwell", "Lightbloom", "Swiftblade", "Shadowfang", "Frostcall", "Emberwick", "Wildshot" }
+function A.TestOn() return test end
+
 local function held() return ns.db and ns.db.assignHeld end
 
 local function setHeld(text, from)
@@ -131,12 +138,14 @@ end
 ---------------------------------------------------------------------------
 -- Sending (lead) and receiving (everyone)
 ---------------------------------------------------------------------------
+-- returns channel, why-not, whisper target
 local function canSend()
-  local ch = channel()
+  local ch, target = channel(), nil
+  if test then ch, target = "WHISPER", myName() end
   if not ch then return nil, "You are not in a group. Copy the text for Discord instead." end
   if InCombatLockdown() then return nil, "Not in a fight. Send it when the fight ends, or copy it for Discord." end
   if plain(safe(C_ChatInfo.InChatMessagingLockdown)) then return nil, "The game blocks addon messages here right now. Copy the text for Discord." end
-  return ch
+  return ch, nil, target
 end
 
 function A.Send(text)
@@ -147,7 +156,7 @@ function A.Send(text)
     p.ver = p.ver + 1
     text = withVersion(text, p.ver)
   end
-  local ch, why = canSend()
+  local ch, why, target = canSend()
   if not ch then return nil, why end
   local wire = encode(text)
   local n = math.ceil(#wire / CHUNK)
@@ -156,7 +165,7 @@ function A.Send(text)
   local worst = 0
   for i = 1, n do
     local part = wire:sub((i - 1) * CHUNK + 1, i * CHUNK)
-    local res = plain(safe(C_ChatInfo.SendAddonMessage, PREFIX, ("S|%d|%d|%d|%s"):format(sendSeq, i, n, part), ch))
+    local res = plain(safe(C_ChatInfo.SendAddonMessage, PREFIX, ("S|%d|%d|%d|%s"):format(sendSeq, i, n, part), ch, target))
     if type(res) == "number" and res ~= 0 then worst = res end
   end
   if worst ~= 0 then return nil, ("The game refused the message (code %d). Copy the text for Discord instead."):format(worst) end
@@ -164,6 +173,10 @@ function A.Send(text)
   for k in pairs(acks) do acks[k] = nil end
   setHeld(text, myName())
   ns.db.assignHeld.accepted = true
+  if test then
+    lastSent.parts = n
+    return text, ("Test: sent %s v%d to yourself in %d part%s. Watch the pretend raiders accept."):format(p.boss, p.ver, n, n > 1 and "s" or "")
+  end
   return text, ("Sent %s v%d to the %s."):format(p.boss, p.ver, ch == "RAID" and "raid" or "group")
 end
 
@@ -171,6 +184,10 @@ function A.Accept()
   local h = held()
   if not h then return "No assignments yet." end
   h.accepted = true
+  if test then
+    if A.Refresh then A.Refresh() end
+    return ("Test: accepted %s v%d (nothing sent: test mode)."):format(h.boss or "?", h.ver or 0)
+  end
   local ch = canSend()
   if ch then safe(C_ChatInfo.SendAddonMessage, PREFIX, ("A|%d|%s"):format(h.ver or 0, h.boss or "?"), ch) end
   if A.Refresh then A.Refresh() end
@@ -193,7 +210,21 @@ local function onMessage(text, chType, sender)
     if box.count < box.n then return end
     incoming[key] = nil
     local full = decode(table.concat(box.got, "", 1, box.n))
-    if who == myName() then return end -- our own send echoed back
+    if who == myName() then -- our own send echoed back (a group send) or whispered to ourselves (test mode)
+      if test and lastSent and not lastSent.echoed then
+        lastSent.echoed = true -- a whisper to yourself can arrive twice: answer once
+        local same = full == lastSent.text
+        ns.print(same and ("test: your assignments came back intact (%d part%s), so sending works."):format(box.n, box.n > 1 and "s" or "")
+          or "test: the text came back changed. Copy it for Discord instead and tell the addon author.")
+        local ver = lastSent.ver
+        for i = 1, 7 do
+          C_Timer.After(0.8 + i * 0.7, function()
+            if test and lastSent and lastSent.ver == ver then acks[FAKE[i]] = ver; if A.Refresh then A.Refresh() end end
+          end)
+        end
+      end
+      return
+    end
     local p = setHeld(full, who)
     if not p then return end
     ns.print(("assignments for %s v%d from %s. Your card shows your part."):format(p.boss, p.ver, who))
@@ -213,6 +244,10 @@ local function groupNames()
   local out, seen = {}, {}
   local function add(n) n = short(plain(n)); if n and not seen[n] then seen[n] = true; out[#out + 1] = n end end
   add(safe(UnitName, "player"))
+  if test then
+    for _, n in ipairs(FAKE) do add(n) end
+    return out
+  end
   local raid = safe(UnitExists, "raid1")
   local total = plain(safe(GetNumGroupMembers)) or 0
   for i = 1, (raid and math.max(total, 1) or 4) do
@@ -242,6 +277,28 @@ function A.Template(boss)
   return table.concat(lines, "\n")
 end
 
+-- test mode: a full example for the pretend raid, you as T1 (made-up text, not a real boss plan)
+function A.Sample()
+  local me = myName() or "You"
+  return table.concat({
+    "Assignments: Test boss v1",
+    ("T1 %s: big defensive on tank hit 1, 3, 5"):format(me),
+    "T2 Ironhide: big defensive on tank hit 2, 4, 6",
+    "H1 Mendwell: heal T1 - dispel group 1",
+    "H2 Lightbloom: heal T2 - dispel group 2",
+    "Soak-A Swiftblade: soak the left circle",
+    "Soak-B Shadowfang: soak the right circle",
+    "DPS Frostcall: kill the adds first",
+    "DPS Emberwick: kill the adds first",
+    "DPS Wildshot: interrupt the boss cast",
+    "DPS Stonewall: stay behind the boss",
+    "all: stack behind the boss, never in front",
+    "if H2 dies: H1 heals T2",
+    "if T2 dies: T1 taunts and tanks alone",
+    "# Test mode: change any line, press Send to group, then Preview card to see each raider's card.",
+  }, "\n")
+end
+
 safe(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("CHAT_MSG_ADDON")
@@ -255,6 +312,7 @@ end)
 -- UI: the assignments window (write / paste, send, copy, use) and your card
 ---------------------------------------------------------------------------
 local win, card
+local previewNext, pretendReceived -- test mode helpers, defined below the card
 
 local function setStatus(msg, bad)
   if not win then return end
@@ -267,20 +325,21 @@ local function buildWindow()
   local St = ns.Style
   win = CreateFrame("Frame", "WoWAssistantRaidAssign", UIParent, "PortraitFrameTemplate")
   ns.Style.SkinWindow(win)
-  win:SetSize(560, 460)
+  win:SetSize(560, 490)
   win:SetPoint("CENTER", UIParent, "CENTER", 0, 40)
   win:SetFrameStrata("HIGH")
   if win.SetTitle then win:SetTitle("Raid assignments") end
   ns.MakeMovable(win, "raidassign")
   table.insert(UISpecialFrames, "WoWAssistantRaidAssign")
 
-  win.head = St.Headline(win, 560 - 24)
+  win.head = St.Headline(win, 560 - 24 - 124)
   win.head:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -36)
   win.head:SetText("Write who does what, send it to the group, and see who accepted.")
 
   local well = CreateFrame("Frame", nil, win)
   well:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -68)
   well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, 108)
+  win.well = well
   well.tex = well:CreateTexture(nil, "BACKGROUND")
   well.tex:SetAllPoints(well)
   well.tex:SetColorTexture(0, 0, 0, 0.45)
@@ -354,28 +413,98 @@ local function buildWindow()
     setStatus(("Using %s v%d. Your card shows your part."):format(p.boss, p.ver))
     if A.ShowCard then A.ShowCard() end
   end)
+
+  -- test mode (D-359): a switch top right, and a row of test buttons above the normal ones while it is on
+  local function small(text, w, tip, fn)
+    local b = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+    ns.Style.SkinButton(b)
+    b:SetSize(w, 22)
+    b:SetText(text)
+    b:SetScript("OnClick", fn)
+    b:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine(self:GetText())
+      GameTooltip:AddLine(tip, 1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip_Hide() end)
+    return b
+  end
+  win.toggleTest = function()
+    A.SetTest(not test)
+    if test then
+      if not (eb:GetText():find("Test boss", 1, true)) then eb:SetText(A.Sample()) end
+      setStatus("Test mode on. Press Send to group: it goes only to you. Then Preview card.")
+    else
+      setStatus("Test mode off. Sends go to your real group again.")
+    end
+  end
+  win.testBtn = small("Test mode: off", 116, "Try assignments alone: a pretend raid of 10, sends go only to you, pretend raiders accept, and you can see each raider's card. Nothing reaches other players.", function() win.toggleTest() end)
+  win.testBtn:SetPoint("TOPRIGHT", win, "TOPRIGHT", -16, -35)
+  win.testRow = {}
+  local tx = 12
+  for _, d in ipairs({
+    { "Load example", 110, "Puts a full example for the pretend raid in the box (you are T1).", function()
+      eb:SetText(A.Sample()); setStatus("Example loaded. Change anything, then Send to group.") end },
+    { "Preview card", 110, "Shows the card as each raider sees it. Press again for the next raider.", function()
+      local msg, err = previewNext(eb:GetText()); setStatus(msg or err, not msg) end },
+    { "Pretend I got it", 130, "Acts as if a raid lead sent you the text: your card opens with Accept, as a raider sees it.", function()
+      local msg, err = pretendReceived(eb:GetText()); setStatus(msg or err, not msg) end },
+    { "Clear test", 100, "Forgets the test send, the pretend accepts and the assignments you hold.", function()
+      lastSent = nil; for k in pairs(acks) do acks[k] = nil end
+      if ns.db then ns.db.assignHeld = nil end -- not-a-setting: the plan you hold
+      if card then card:Hide() end
+      setStatus("Test cleared."); A.Refresh() end },
+  }) do
+    local b = small(d[1], d[2], d[3], d[4])
+    b:SetPoint("BOTTOMLEFT", win, "BOTTOMLEFT", tx, 44)
+    tx = tx + d[2] + 8
+    win.testRow[#win.testRow + 1] = b
+  end
+  A.Layout()
 end
+
+-- test mode changes the window: title, switch text, the test row, and room for it
+function A.Layout()
+  if not win then return end
+  if win.SetTitle then win:SetTitle(test and "Raid assignments - TEST MODE" or "Raid assignments") end
+  win.testBtn:SetText(test and "Test mode: ON" or "Test mode: off")
+  for _, b in ipairs(win.testRow) do b:SetShown(test) end
+  win.well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, test and 136 or 108)
+  win.head:SetText(test and "Test mode: a pretend raid of 10. Sends go only to you; nothing reaches other players."
+    or "Write who does what, send it to the group, and see who accepted.")
+end
+
+-- preview (test mode): show the card as another player sees it, from the text in the window
+local preview -- { name, text }
 
 local function fillCard()
   local St = ns.Style
   local h = held()
-  local p = h and A.Parse(h.text)
+  local text = preview and preview.text or (h and h.text)
+  local who = preview and preview.name or myName()
+  local p = text and A.Parse(text)
   local body
+  card.sub:SetText("")
   if not p or p.err then
     card.title:SetText("Your assignments")
     body = "None yet. They show here when your raid lead sends them, or paste them in /wraid assign."
   else
-    card.title:SetText(("Your assignments - %s v%d"):format(p.boss, p.ver))
-    local mine = A.Mine(p, myName())
+    card.title:SetText(preview and ("%s's card - %s v%d"):format(who, p.boss, p.ver) or ("Your assignments - %s v%d"):format(p.boss, p.ver))
+    local mine = A.Mine(p, who)
     local lines = {}
     for _, m in ipairs(mine) do lines[#lines + 1] = ("%s%s|r: %s"):format(St.HEX.gold, m.label, m.text) end
-    if #lines == 0 then lines[1] = "Nothing for you by name. Ask your raid lead for a spot." end
+    if #lines == 0 then lines[1] = preview and ("Nothing for %s by name."):format(who) or "Nothing for you by name. Ask your raid lead for a spot." end
     body = table.concat(lines, "\n")
-    local from = h.from and h.from ~= "pasted" and (" from " .. h.from) or ""
-    card.sub:SetText(h.accepted and ("Accepted" .. from) or ("New" .. from .. ": press Accept"))
+    if preview then
+      card.sub:SetText("Test mode preview: what " .. who .. " sees")
+    else
+      local from = h.from and h.from ~= "pasted" and (" from " .. h.from) or ""
+      card.sub:SetText((h.accepted and ("Accepted" .. from) or ("New" .. from .. ": press Accept")) .. (test and " (test)" or ""))
+    end
   end
   card.body:SetText(body)
-  card.accept:SetShown(h and not h.accepted and true or false)
+  card.accept:SetShown((not preview) and h and not h.accepted and true or false)
   local hgt = 12 + card.title:GetStringHeight() + 4 + card.sub:GetStringHeight() + 8 + card.body:GetStringHeight() + 12
   if card.accept:IsShown() then hgt = hgt + 30 end
   card:SetHeight(math.max(80, hgt))
@@ -412,10 +541,46 @@ local function buildCard()
   card.accept:SetScript("OnClick", function() ns.print(A.Accept()) end)
 end
 
-function A.ShowCard()
+function A.ShowCard(asName, text)
+  preview = asName and { name = asName, text = text } or nil
   buildCard()
   fillCard()
   card:Show()
+end
+
+-- test mode: the names that have a spot in the text, you first, for Preview card to step through
+local previewIdx = 0
+function previewNext(text)
+  local p = A.Parse(text)
+  if p.err then return nil, p.err end
+  local names, seen = {}, {}
+  local me = myName()
+  for _, e in ipairs(p.lines) do
+    if e.kind == "spot" and not seen[lower(e.name)] then
+      seen[lower(e.name)] = true
+      if lower(e.name) == lower(me) then table.insert(names, 1, e.name) else names[#names + 1] = e.name end
+    end
+  end
+  if #names == 0 then return nil, "No spot lines to preview. Write lines like \"T1 Name: what to do\"." end
+  previewIdx = previewIdx % #names + 1
+  A.ShowCard(names[previewIdx], text)
+  return ("Previewing %s's card (%d of %d). Press again for the next one."):format(names[previewIdx], previewIdx, #names)
+end
+
+-- test mode: pretend a raid lead sent you the text, so your card opens with Accept as a raider sees it
+function pretendReceived(text)
+  local p, err = setHeld(text, "Test lead")
+  if not p then return nil, err end
+  A.ShowCard()
+  return ("Test: you got %s v%d from Test lead. Press Accept on your card."):format(p.boss, p.ver)
+end
+
+function A.SetTest(on)
+  test = on and true or false
+  lastSent, preview, previewIdx = nil, nil, 0
+  for k in pairs(acks) do acks[k] = nil end
+  if A.Layout then A.Layout() end
+  if A.Refresh then A.Refresh() end
 end
 
 function A.Refresh()
@@ -426,7 +591,9 @@ end
 function A.Open()
   buildWindow()
   local h = held()
-  win.eb:SetText((ns.db and ns.db.assignDraft) or (h and h.text) or A.Template())
+  local d = ns.db and ns.db.assignDraft
+  win.eb:SetText((test and ((d and d:find("Test boss", 1, true) and d) or A.Sample())) or (ns.db and ns.db.assignDraft) or (h and h.text) or A.Template())
+  A.Layout()
   setStatus("")
   win:Show()
   A.Refresh()
@@ -435,8 +602,9 @@ end
 ns.API.RegisterCommand("assign", function(arg)
   if arg == "card" then A.ShowCard() return end
   if arg == "accept" then ns.print(A.Accept()) return end
+  if arg == "test" then A.Open(); if not test then win.toggleTest() end return end
   A.Open()
-end, "raid assignments: write, send and accept who does what (add card or accept)")
+end, "raid assignments: write, send and accept who does what (add card, accept or test)")
 
 ns.RegisterSettings({
   title = "Raid assignments",
@@ -444,6 +612,8 @@ ns.RegisterSettings({
     { kind = "button", label = "Open raid assignments", tip = "Write who does what for a boss, send it to your group, or paste it from Discord.",
       run = function() A.Open() end },
     { kind = "button", label = "Show my card", tip = "Your own lines from the assignments you hold.", run = function() A.ShowCard() end },
+    { kind = "button", label = "Try it in test mode", tip = "Opens raid assignments in test mode: a pretend raid of 10, sends go only to you, pretend raiders accept, and you can preview each raider's card. Off after /reload.",
+      run = function() A.Open(); if not test then win.toggleTest() end end },
     { kind = "toggle", key = "assignPopup", label = "Show my card when assignments arrive",
       get = function() return not (ns.db and ns.db.assignPopup == false) end,
       set = function(v) if ns.db then ns.db.assignPopup = v and true or false end end,
