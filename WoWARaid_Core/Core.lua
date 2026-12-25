@@ -12,7 +12,7 @@
 
 local ADDON_NAME, ns = ...
 
-ns.VERSION = "1.1.1"
+ns.VERSION = "1.2.0"
 ns.SCHEMA_VERSION = 1
 ns.CAPPED_KEYS = { "raidGear" } -- CAPPED_KEYS: each registers ns.SaveCap(key, fn) in its own file (verify check 22)
 local saveCaps = {}
