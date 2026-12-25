@@ -10,7 +10,7 @@
 -- (B17, B18); C_Timer.After (H14); SLASH_* / SlashCmdList, print (FrameXML globals).
 local ADDON_NAME, ns = ...
 
-ns.VERSION = "1.2.0"
+ns.VERSION = "1.3.0"
 local CORE = "WoWARaid_Core"
 local TRIES, EVERY = 10, 3 -- ask for the guild up to 10 times, 3 s apart
 

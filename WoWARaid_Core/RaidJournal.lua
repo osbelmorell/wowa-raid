@@ -829,10 +829,50 @@ local function placeScroll()
   scroll:SetPoint("TOPLEFT", win, "TOPLEFT", PANE_X, top)
   scroll:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -28, 14)
 end
+-- Help page (D-358): read me, commands, settings, version and updates, all in one place
+local function renderHelp(L)
+  local status, behind = "v" .. ns.VERSION, false
+  if ns.Version then status, behind = ns.Version.Status() end
+  L[#L + 1] = head("Version")
+  L[#L + 1] = (behind and C_RED or C_OK) .. status .. "|r\n"
+    .. "- Update or reinstall: double-click Install-WoWA-Raid.cmd again, then restart WoW.\n"
+    .. "- Get the installer: " .. (ns.Version and ns.Version.HOME or "the WoWA Raid release page") .. "\n"
+    .. C_MUTED .. "WoWA Raid has no internet. It learns about a newer version from guildmates who run it.|r"
+  L[#L + 1] = head("What WoWA Raid does")
+  L[#L + 1] = "- Raid Journal: every boss, with what your role does, abilities, timeline, map and lead calls.\n"
+    .. "- Fight display: timer bars and the NEXT box in a boss fight; a card with the boss and your job.\n"
+    .. "- Raid helper: group buffs, Rebirth by priority, taunt.\n"
+    .. "- Raid assignments: the raid lead sends who does what; you get a card with your part.\n"
+    .. "- Raid Reports and the fight review after each pull."
+  L[#L + 1] = head("Commands")
+  L[#L + 1] = "- /wraid: this Raid Journal (also the minimap button)\n"
+    .. "- /wraid setup: every setting (also Ctrl-click the minimap button, or Setup at the top)\n"
+    .. "- /wraid assign: raid assignments (Assignments at the top)\n"
+    .. "- /wraid assign card: your own assignments card\n"
+    .. "- /wraid bd and /wraid raid: boss cards, sync, keys, practice pulls\n"
+    .. "- /wraid comms: the raid message test\n"
+    .. "- /wraid guild: which guilds may use WoWA Raid\n"
+    .. "- /wraid help: every command in chat"
+  L[#L + 1] = head("Settings")
+  L[#L + 1] = "- Open Setup at the top of this window. Your role, raid lead mode, bars, scale, windows and the minimap button live there.\n"
+    .. "- Lock windows in Setup > Windows so nothing moves by accident."
+  L[#L + 1] = head(SHUT .. "Raid assignments: how they work")
+  L[#L + 1] = "- The raid lead opens Assignments, presses Fill from group, writes a spot per player and presses Send to group.\n"
+    .. "- You get a card with your lines and an Accept button. The lead sees who accepted.\n"
+    .. "- In a fight, or when the game blocks addon messages, the lead copies the text to Discord: paste it in Assignments and press Use these."
+  L[#L + 1] = head(SHUT .. "Who can use it")
+  L[#L + 1] = "- Only members of the guilds the raid lead listed. Anyone else sees one line in chat and nothing else. Type /wraid guild to see the list."
+end
+
 local function renderGuide(keepScroll)
   local r = raid()
   if not win or not r then return end
   win:SetScale(uiScale() / 1.35) -- D-279: follows the raid size slider; 1.0 by default
+  if win.ver then
+    local n = ns.Version and ns.Version.Newest()
+    win.ver.text:SetText(n and ("v%s · update %s available"):format(ns.VERSION, n.ver) or ("v" .. ns.VERSION))
+    if n then win.ver.text:SetTextColor(1, 0.3, 0.25) else win.ver.text:SetTextColor(0.62, 0.62, 0.66) end
+  end
   local L = {}
   local isBoss = selected and ns.RaidBossByKey(selected) ~= nil
   if selected == "lead" then
@@ -841,6 +881,11 @@ local function renderGuide(keepScroll)
     setHeader("Raid lead", raidLabel(r) .. (R.inRaid and "" or " - not in a raid: showing your party"),
       { { ("%d players"):format(#R.list) }, { ("%d tanks"):format(#R.tanks) }, { ("%d healers"):format(#R.healers) }, { ("%d damage"):format(#R.dps) } },
       nil, "RL")
+  elseif selected == "help" then
+    renderHelp(L)
+    local behind = ns.Version and ns.Version.Newest()
+    setHeader("Help", "WoWA Raid - read me, commands, settings and updates",
+      { { "v" .. ns.VERSION }, behind and { "Update: " .. behind.ver, BAD } or { "No newer version seen", GOOD } }, nil, "HE")
   elseif selected == "prep" then
     renderPrep(L)
     setHeader("Raid prep", raidLabel(r) .. " - buff check and what to bring", nil, nil, "RP")
@@ -1054,10 +1099,29 @@ local function buildGuide()
   if win.SetTitle then win:SetTitle("Raid Journal - " .. raidLabel(r)) end
   ns.MakeMovable(win, "raidguide")
   table.insert(UISpecialFrames, "WoWAssistantRaidGuide")
+  -- the version, top right of the title bar (D-358): grey when no newer one is seen, red with the new number when it is;
+  -- click = the Help page
+  win.ver = CreateFrame("Button", nil, win)
+  win.ver:SetPoint("TOPRIGHT", win, "TOPRIGHT", -32, -4)
+  win.ver:SetSize(260, 18)
+  win.ver:SetFrameLevel(win:GetFrameLevel() + 10)
+  win.ver.text = win.ver:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  win.ver.text:SetAllPoints(win.ver)
+  win.ver.text:SetJustifyH("RIGHT")
+  win.ver:SetScript("OnClick", function() selected = "help"; win.test:Hide(); renderGuide() end)
+  win.ver:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMLEFT")
+    GameTooltip:SetText("WoWA Raid version")
+    GameTooltip:AddLine(ns.Version and (ns.Version.Status()) or ("v" .. ns.VERSION), 1, 1, 1, true)
+    GameTooltip:AddLine("Click: Help, commands and how to update.", 1, 0.82, 0, true)
+    GameTooltip:Show()
+  end)
+  win.ver:SetScript("OnLeave", function() GameTooltip:Hide() end)
   -- top bar: the raid's own pages (D-279: they were rows in the boss list)
   win.pages = {}
   local px = 16
-  for _, p in ipairs({ { "home", "Overview" }, { "prep", "Prep" }, { "lead", "Raid lead" }, { "review", "Reports" } }) do
+  for _, p in ipairs({ { "home", "Overview" }, { "prep", "Prep" }, { "lead", "Raid lead" }, { "review", "Reports" },
+      { "assign", "Assignments" }, { "help", "Help" }, { "setup", "Setup" } }) do
     local b = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
     ns.Style.SkinButton(b) -- D-276
     b:SetSize(#p[2] * 7 + 30, 24)
@@ -1066,6 +1130,8 @@ local function buildGuide()
     b.key = p[1]
     b:SetScript("OnClick", function()
       if p[1] == "review" then if ns.RaidReviewOpen then ns.RaidReviewOpen() end return end
+      if p[1] == "assign" then if ns.Assign then ns.Assign.Open() end return end
+      if p[1] == "setup" then if ns.SettingsToggle then ns.SettingsToggle() end return end
       selected = p[1] ~= "home" and p[1] or nil
       win.test:Hide()
       renderGuide()
@@ -1282,3 +1348,8 @@ end
 
 RG.buffCheck, RG.ejLoad, RG.nextRaid, RG.ej = buffCheck, ejLoad, nextRaid, ej
 function RG.selected() return selected end
+
+-- redraw the open journal (the version check calls this when a newer version is seen, D-358)
+function ns.RaidJournalRefresh()
+  if win and win:IsShown() then renderGuide(true) end
+end
