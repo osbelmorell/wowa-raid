@@ -12,7 +12,7 @@
 
 local ADDON_NAME, ns = ...
 
-ns.VERSION = "1.10.0"
+ns.VERSION = "1.11.0"
 ns.SCHEMA_VERSION = 1
 ns.CAPPED_KEYS = { "raidGear" } -- CAPPED_KEYS: each registers ns.SaveCap(key, fn) in its own file (verify check 22)
 local saveCaps = {}
@@ -212,7 +212,7 @@ end
 local FROM_WOWA = { -- FROM_WOWA begin (every saved key the raid files use)
   "bdButtonImage", "bdJournalID", "bossNpc", "bossSpot", "raidCardOff", "raidEncounters", "raidGear", "raidHelperOff",
   "raidHelperPos", "raidHelperSeen", "raidKills", "raidLastPull", "raidMapProbe", "raidMaps", "raidMark", "raidOwnBars",
-  "raidPick", "raidPulls", "raidRoles", "raidScale", "raidSet", "raidTargets", "taunt", "tauntCD",
+  "raidPick", "raidPulls", "raidRoles", "raidScale", "raidSet", "raidTargets", "taunt", "tauntCD", "walkMode",
 } -- FROM_WOWA end
 local FROM_WOWA_POS = { "raidcard", "raidbars", "raidcopy", "raidguide", "raidreview" }
 local FROM_WOWA_FOLDS = { "journal", "reports" }

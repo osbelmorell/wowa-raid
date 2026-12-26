@@ -489,6 +489,7 @@ local function walkDraw(V)
     f:SetFrameLevel(V.art:GetFrameLevel() + (mine and 5 or 4))
     local u, v = walkAt(un.tr, math.min(t, un.d or t), rp.dt)
     local dim = W.focus and un.r ~= myRole and not mine
+    if W.mode == "steps" then dim = W.stepFocus and not W.stepFocus[un.r] or false end -- D-369: the step's roles stay bright
     if u then
       local x, y = u * aw, -v * ah
       if un.d and t >= un.d then
@@ -507,6 +508,7 @@ local function walkDraw(V)
   if bu then
     W.boss:ClearAllPoints(); W.boss:SetPoint("CENTER", V.art, "TOPLEFT", bu * aw, -bv * ah); W.boss:Show()
   else W.boss:Hide() end
+  if W.mode == "steps" then return end -- D-369: the slide text stays
   -- caption: the boss's latest cast (shown 6 s) and what your role does
   local cap
   for _, c in ipairs(rp.casts or {}) do
@@ -524,6 +526,115 @@ local function walkSetPlay(V, on)
   W.playing = on
   W.play:SetText(on and "Pause" or "Play")
 end
+-- D-369 (user: "keep it as a replay, and create a step by step like slides ... tank pulls, other tank behind, dps range"):
+-- Steps = slides over the same kill: 1 the pull (who tanks, the lead's checklist, how far each role stood), then the first
+-- cast of each dangerous ability (its line for every role; the roles it hits stay bright, the rest dim), then the kill.
+-- Next / Previous glide the raid to the moment; "Play this step" runs the real movement from the step before.
+local STEP_ROLE = { tank = "Tanks", healer = "Healers", melee = "Melee", ranged = "Ranged" }
+local function stepSpread(P, plan, rp, t)
+  local bu, bv = walkAt(P.boss, t, rp.dt)
+  if not bu then return nil end
+  local by = {}
+  for _, un in ipairs(P.units) do
+    if not (un.d and t >= un.d) then
+      local u, v = walkAt(un.tr, t, rp.dt)
+      if u then
+        local d = math.sqrt(((u - bu) * plan.w) ^ 2 + ((v - bv) * plan.h) ^ 2)
+        by[un.r] = by[un.r] or {}
+        table.insert(by[un.r], d)
+      end
+    end
+  end
+  local out = {}
+  for _, r in ipairs({ "tank", "melee", "ranged", "healer" }) do
+    local l = by[r]
+    if l and #l > 0 then table.sort(l); out[#out + 1] = ("%s %d yd"):format(STEP_ROLE[r], math.floor(l[math.floor((#l + 1) / 2)] + 0.5)) end
+  end
+  return #out > 0 and table.concat(out, " · ") or nil
+end
+local function stepSay(say)
+  local o = {}
+  for _, r in ipairs({ "all", "tank", "healer", "melee", "ranged" }) do
+    local s = say and say[r]
+    if s and s ~= "" then o[#o + 1] = (r == "all" and "Everyone" or STEP_ROLE[r]) .. ": " .. s end
+  end
+  return table.concat(o, "\n")
+end
+local function buildSteps(plan, bossKey)
+  local rp = plan.replay
+  local P = walkParse(rp)
+  local b
+  for _, x in ipairs(raid().bosses or {}) do if x.key == bossKey then b = x end end
+  if not b then return {} end
+  local lead = b.lead or {}
+  local steps = {}
+  local tanks = {}
+  for _, un in ipairs(P.units) do if un.r == "tank" then tanks[#tanks + 1] = un.n end end
+  local t0 = math.min(8, rp.dur)
+  local first = {}
+  if #tanks > 0 then
+    first[#first + 1] = ("Tank 1 (%s) pulls and holds the boss%s."):format(tanks[1], tanks[2] and ("; Tank 2 (" .. tanks[2] .. ") stands ready to taunt") or "")
+  end
+  for _, c in ipairs(lead.check or {}) do first[#first + 1] = "- " .. c end
+  local sp = stepSpread(P, plan, rp, t0)
+  if sp then first[#first + 1] = C_MUTED .. "In your kill, distance from the boss: " .. sp .. "|r" end
+  steps[1] = { t = t0, title = "Step 1: the pull, everyone to their spot", text = table.concat(first, "\n") }
+  local abil = {}
+  for _, a in ipairs(abilitiesOf(b, (ns.RaidRole()))) do abil[a.key] = a end
+  local seen, n = {}, 0
+  for _, c in ipairs(rp.casts or {}) do
+    local a = abil[c.n:lower()]
+    if a and not seen[a.key] and (a.sev == "High" or a.sev == "Medium") and n < 7 then
+      seen[a.key], n = true, n + 1
+      local focus
+      if not a.all then focus = {}; for r in pairs(a.who) do focus[r] = true end end
+      local st = math.min(rp.dur, c.t + 2)
+      local txt = stepSay(a.ev and a.ev.say)
+      if txt == "" then txt = a.todo or "" end
+      local sp2 = stepSpread(P, plan, rp, st)
+      if sp2 then txt = txt .. (txt ~= "" and "\n" or "") .. C_MUTED .. "Here, distance from the boss: " .. sp2 .. "|r" end
+      steps[#steps + 1] = { t = st, title = ("Step %d: %s at %s"):format(#steps + 1, a.name, clock(c.t)), text = txt, focus = focus }
+    end
+  end
+  local dead = 0
+  for _, un in ipairs(P.units) do if un.d then dead = dead + 1 end end
+  steps[#steps + 1] = { t = rp.dur, title = ("Step %d: the kill at %s"):format(#steps + 1, clock(rp.dur)),
+    text = (lead.win and (lead.win .. "\n") or "") .. C_MUTED .. ("%d death%s in this kill.|r"):format(dead, dead == 1 and "" or "s") }
+  return steps
+end
+local function showStep(V, i, how) -- how: "jump" = glide there fast; "play" = the real movement from the step before
+  local W = V.walk
+  local st = W.steps and W.steps[i]
+  if not st then return end
+  W.si = i
+  W.stepFocus = st.focus
+  walkSetPlay(V, false)
+  if how == "play" then
+    local prev = W.steps[i - 1]
+    W.t = prev and prev.t or 0
+    W.target, W.trate = st.t, W.speed
+  else
+    W.target, W.trate = st.t, math.max(8, math.abs(st.t - W.t) / 1.2)
+  end
+  W.clock:SetText(("Step %d of %d"):format(i, #W.steps))
+  W.cap:SetText(C_ROLE .. st.title .. "|r\n" .. st.text)
+  W.prev:SetEnabled(i > 1)
+  W.next:SetEnabled(i < #W.steps)
+  walkDraw(V)
+end
+local function walkMode(V, m)
+  local W = V.walk
+  W.mode = m
+  if ns.db then ns.db.walkMode = m end
+  ns.Style.SetSelected(W.mR, m == "replay")
+  ns.Style.SetSelected(W.mS, m == "steps")
+  for _, b in ipairs(W.replayBtns) do b:SetShown(m == "replay") end
+  for _, b in ipairs(W.stepBtns) do b:SetShown(m == "steps") end
+  W.target = nil
+  walkSetPlay(V, false)
+  if m == "steps" and W.steps and #W.steps > 0 then showStep(V, W.si or 1, "jump")
+  else W.stepFocus = nil; walkDraw(V) end
+end
 local function drawWalk(V, plan, bossKey, y)
   local St = ns.Style
   local rp = plan.replay
@@ -531,10 +642,17 @@ local function drawWalk(V, plan, bossKey, y)
   if not W then
     W = { units = {}, t = 0, speed = 1 }
     V.walk = W
+    W.modes = CreateFrame("Frame", nil, V)
+    W.modes:SetSize(PANE_W, 24)
+    W.mR = walkButton(W.modes, "Replay", 90, function() walkMode(V, "replay") end)
+    W.mR:SetPoint("LEFT", W.modes, "LEFT", 0, 0)
+    W.mS = walkButton(W.modes, "Steps", 90, function() walkMode(V, "steps") end)
+    W.mS:SetPoint("LEFT", W.mR, "RIGHT", 8, 0)
     W.bar = CreateFrame("Frame", nil, V)
     W.bar:SetSize(PANE_W, 24)
     W.play = walkButton(W.bar, "Play", 70, function()
       if W.t >= (W.rp and W.rp.dur or 0) then W.t = 0 end
+      W.target = nil
       walkSetPlay(V, not W.playing)
     end)
     W.play:SetPoint("LEFT", W.bar, "LEFT", 0, 0)
@@ -557,11 +675,20 @@ local function drawWalk(V, plan, bossKey, y)
       walkDraw(V)
     end)
     W.foc:SetPoint("LEFT", W.spd, "RIGHT", 8, 0)
+    W.prev = walkButton(W.bar, "Previous", 84, function() showStep(V, (W.si or 1) - 1, "jump") end)
+    W.prev:SetPoint("LEFT", W.bar, "LEFT", 0, 0)
+    W.next = walkButton(W.bar, "Next", 84, function() showStep(V, (W.si or 1) + 1, "jump") end)
+    W.next:SetPoint("LEFT", W.prev, "RIGHT", 8, 0)
+    W.again = walkButton(W.bar, "Play this step", 116, function() showStep(V, W.si or 1, "play") end)
+    W.again:SetPoint("LEFT", W.next, "RIGHT", 8, 0)
+    W.replayBtns = { W.play, W.back, W.fwd, W.restart, W.spd, W.foc }
+    W.stepBtns = { W.prev, W.next, W.again }
     W.clock = W.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     W.clock:SetPoint("RIGHT", W.bar, "RIGHT", -4, 0)
     W.cap = V:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     W.cap:SetWidth(PANE_W)
     W.cap:SetJustifyH("LEFT")
+    W.cap:SetSpacing(3)
     W.boss = CreateFrame("Frame", nil, V.art)
     W.boss:SetSize(20, 20)
     W.boss.bg = W.boss:CreateTexture(nil, "ARTWORK")
@@ -572,33 +699,44 @@ local function drawWalk(V, plan, bossKey, y)
     W.boss.txt:SetText("Boss")
     W.driver = CreateFrame("Frame", nil, V)
     W.driver:SetScript("OnUpdate", function(_, el)
-      if not W.playing or not W.rp then return end
+      if not W.rp then return end
+      if W.target then -- a step: glide (or play) to its moment, then stop
+        local d, s = W.target - W.t, el * (W.trate or 8)
+        if math.abs(d) <= s then W.t, W.target = W.target, nil else W.t = W.t + (d > 0 and s or -s) end
+        walkDraw(V)
+        return
+      end
+      if not W.playing then return end
       W.t = W.t + el * W.speed
       if W.t >= W.rp.dur then W.t = W.rp.dur; walkSetPlay(V, false) end
       walkDraw(V)
     end)
   end
   if W.key ~= bossKey then
-    W.key, W.rp, W.t = bossKey, rp, 0
+    W.key, W.rp, W.t, W.target = bossKey, rp, 0, nil
     W.tips = walkTips(bossKey)
-    walkSetPlay(V, false)
+    W.steps, W.si = buildSteps(plan, bossKey), 1
+    walkMode(V, W.mode or (ns.db and ns.db.walkMode) or "replay")
   end
   W.boss:SetFrameLevel(V.art:GetFrameLevel() + 6)
+  W.modes:ClearAllPoints()
+  W.modes:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 8))
+  W.modes:Show()
   W.bar:ClearAllPoints()
-  W.bar:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 8))
+  W.bar:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 8 + 24 + 8))
   W.bar:Show()
   W.cap:ClearAllPoints()
-  W.cap:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 8 + 24 + 8))
+  W.cap:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 8 + 24 + 8 + 24 + 8))
   W.cap:Show()
   W.driver:Show()
   walkDraw(V)
-  return 8 + 24 + 8 + 36
+  return 8 + 24 + 8 + 24 + 8 + 130
 end
 local function hideWalk(V)
   local W = V.walk
   if not W then return end
   walkSetPlay(V, false)
-  W.bar:Hide(); W.cap:Hide(); W.boss:Hide(); W.driver:Hide()
+  W.bar:Hide(); W.modes:Hide(); W.cap:Hide(); W.boss:Hide(); W.driver:Hide()
   for _, f in ipairs(W.units) do f:Hide(); f.dead:Hide() end
   W.key = nil
 end
@@ -1069,7 +1207,8 @@ local function renderBoss(L, b)
       local rp = plan.replay
       if rp then -- D-366
         L[#L + 1] = ("Walkthrough: your fastest kill (%s, %s) replayed on the room, every raider as their class icon where they really stood (you in a gold frame). "
-          .. "Press Play; captions show each boss cast and what your role does. \"My role only\" dims the rest; red = someone died there."):format(clock(rp.dur), (rp.when or ""):match("^(%d+/%d+)") or "")
+          .. "Replay: press Play, captions show each boss cast and what your role does; \"My role only\" dims the rest; red = someone died there. "
+          .. "Steps: the fight as slides (the pull, each dangerous ability, the kill); Next glides the raid there, \"Play this step\" shows the real movement."):format(clock(rp.dur), (rp.when or ""):match("^(%d+/%d+)") or "")
       else
         L[#L + 1] = ("Room plan from your combat logs: where your raid stood in %d pulls (lighter = stood there more). North is up. "
           .. "Icons = where each role usually stood; gold = where the boss starts; red dots = the latest deaths."):format(plan.pulls)
