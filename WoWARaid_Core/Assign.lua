@@ -10,7 +10,7 @@
 --   all: stack behind the boss
 --   if H2 dies: H1 heals T2
 --   # a line starting with # is a note for the lead only
--- APIs (docs/research.md): C_ChatInfo.RegisterAddonMessagePrefix / SendAddonMessage / InChatMessagingLockdown, CHAT_MSG_ADDON
+-- APIs (docs/research.md): C_ChatInfo.RegisterAddonMessagePrefix / SendAddonMessage / InChatMessagingLockdown, CHAT_MSG_ADDON (result 11 + ADDON_RESTRICTION_STATE_CHANGED: H237)
 --   (H101), UnitName / UnitExists("raidN"/"partyN") (H51), GetNumGroupMembers (H160), InCombatLockdown (B31), C_Timer.After
 --   (H14), time (B9), issecretvalue (H9), EditBox SetMultiLine / HighlightText / SetFocus (H184, H121, row 195),
 --   ScrollFrame (B34), PortraitFrameTemplate / BackdropTemplate / UIPanelButtonTemplate (H22), UISpecialFrames (H22).
@@ -163,17 +163,20 @@ end
 ---------------------------------------------------------------------------
 -- Sending (lead) and receiving (everyone)
 ---------------------------------------------------------------------------
--- returns channel, why-not, whisper target
+-- returns channel, why-not, whisper target, blocked (a fight or a lockdown: queue it, D-368)
+local pending -- D-368: { text = ... } and / or { ack = true }: sent by itself once the game allows it again (H237 b)
+local QUEUED = " Queued: it sends by itself when the fight ends."
 local function canSend()
   local ch, target = channel(), nil
   if test then ch, target = "WHISPER", myName() end
-  if not ch then return nil, "You are not in a group. Copy the text for Discord instead." end
-  if InCombatLockdown() then return nil, "Not in a fight. Send it when the fight ends, or copy it for Discord." end
-  if plain(safe(C_ChatInfo.InChatMessagingLockdown)) then return nil, "The game blocks addon messages here right now. Copy the text for Discord." end
+  if not ch then return nil, "You are not in a group." end
+  if InCombatLockdown() then return nil, "You are in a fight.", nil, true end
+  if plain(safe(C_ChatInfo.InChatMessagingLockdown)) then return nil, "The game blocks addon messages right now.", nil, true end
   return ch, nil, target
 end
 
 function A.Send(text)
+  local orig = text
   local p = A.Parse(text)
   if p.err then return nil, p.err end
   local prev = lastSent or held()
@@ -181,8 +184,11 @@ function A.Send(text)
     p.ver = p.ver + 1
     text = withVersion(text, p.ver)
   end
-  local ch, why, target = canSend()
-  if not ch then return nil, why end
+  local ch, why, target, blocked = canSend()
+  if not ch then
+    if blocked then pending = pending or {}; pending.text = orig; return nil, why .. QUEUED end
+    return nil, why .. " Copy the text for Discord instead."
+  end
   local wire = encode(text)
   local n = math.ceil(#wire / CHUNK)
   if n > MAX_CHUNKS then return nil, ("Too long to send (%d characters, %d fit). Shorten it, or copy it for Discord."):format(#text, CHUNK * MAX_CHUNKS) end
@@ -193,7 +199,9 @@ function A.Send(text)
     local res = plain(safe(C_ChatInfo.SendAddonMessage, PREFIX, ("S|%d|%d|%d|%s"):format(sendSeq, i, n, part), ch, target))
     if type(res) == "number" and res ~= 0 then worst = res end
   end
+  if worst == 11 then pending = pending or {}; pending.text = orig; return nil, "The game held the message back (lockdown)." .. QUEUED end -- AddOnMessageLockdown (H237 b)
   if worst ~= 0 then return nil, ("The game refused the message (code %d). Copy the text for Discord instead."):format(worst) end
+  if pending then pending.text = nil end
   lastSent = { boss = p.boss, ver = p.ver, text = text }
   for k in pairs(acks) do acks[k] = nil end
   setHeld(text, myName())
@@ -213,7 +221,12 @@ function A.Accept()
     if A.Refresh then A.Refresh() end
     return ("Test: accepted %s v%d (nothing sent: test mode)."):format(h.boss or "?", h.ver or 0)
   end
-  local ch = canSend()
+  local ch, _, _, blocked = canSend()
+  if not ch and blocked then -- D-368: tell the lead after the fight
+    pending = pending or {}; pending.ack = true
+    if A.Refresh then A.Refresh() end
+    return ("Accepted %s v%d. The lead hears it when the fight ends."):format(h.boss or "?", h.ver or 0)
+  end
   if ch then safe(C_ChatInfo.SendAddonMessage, PREFIX, ("A|%d|%s"):format(h.ver or 0, h.boss or "?"), ch) end
   if A.Refresh then A.Refresh() end
   return ("Accepted %s v%d."):format(h.boss or "?", h.ver or 0)
@@ -431,6 +444,35 @@ function A.KeyFor(name)
   for _, x in ipairs(A.Bosses()) do if lower(x.name) == n then return x.key end end
 end
 
+-- D-368: a send or accept the game held back (a fight, chat lockdown, result 11 AddOnMessageLockdown: H237 b) goes out by
+-- itself 2 s after the fight ends (PLAYER_REGEN_ENABLED, B31), the encounter ends, or the game lifts an addon restriction
+-- (ADDON_RESTRICTION_STATE_CHANGED, H237 a); still blocked = it stays queued for the next of those.
+local function flushPending()
+  local p = pending
+  if not p then return end
+  pending = nil
+  if p.text then
+    local t, msg = A.Send(p.text)
+    if t then ns.print("Assignments: " .. msg .. " (held back during the fight)")
+    elseif not pending then ns.print("Assignments: not sent after the fight. " .. tostring(msg)) end
+  end
+  if p.ack then
+    local h = held()
+    local ch, _, _, blocked = canSend()
+    if ch and h then safe(C_ChatInfo.SendAddonMessage, PREFIX, ("A|%d|%s"):format(h.ver or 0, h.boss or "?"), ch)
+    elseif blocked then pending = pending or {}; pending.ack = true end
+  end
+  if A.Refresh then A.Refresh() end
+end
+function A.Pending() return pending end
+local qev = CreateFrame("Frame")
+qev:RegisterEvent("PLAYER_REGEN_ENABLED")
+qev:RegisterEvent("ENCOUNTER_END")
+qev:RegisterEvent("ADDON_RESTRICTION_STATE_CHANGED")
+qev:SetScript("OnEvent", function()
+  if pending then C_Timer.After(2, function() local ok, err = pcall(flushPending); if not ok then ns.print("assignments error: " .. tostring(err)) end end) end
+end)
+
 safe(C_ChatInfo.RegisterAddonMessagePrefix, PREFIX)
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("CHAT_MSG_ADDON")
@@ -597,7 +639,7 @@ local function buildWindow()
   button("Send to group", 120, 140, "Sends the text to everyone in your group with WoWA Raid. A changed text sent again gets the next version.", function()
     local text, msg = A.Send(eb:GetText())
     if text then setText(text) end
-    setStatus(msg, not text)
+    setStatus(msg, not text and not (A.Pending() and A.Pending().text)) -- D-368: queued is not an error
     A.Refresh()
   end)
   button("Copy for Discord", 130, 268, "Selects the text: press Ctrl+C, then paste it in Discord. Raiders paste it here and press Use these.", function()

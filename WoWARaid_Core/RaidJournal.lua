@@ -201,8 +201,9 @@ local function abilitiesOf(b, role)
     end
     if when == "" then when = "time not measured yet" end
     a.when = when:gsub("^first ", RG.guideOnly(b) and "about " or "first "):gsub(", every ", RG.guideOnly(b) and ", about every " or ", every ")
-      .. (RG.guideOnly(b) and " (guides)" or (a.est and " (moves a little)" or "")) -- D-333 (audit R9)
+      .. (RG.guideOnly(b) and " (guides)" or (b.timerSrc == "public" and not a.labT and " (public kills)") or (a.est and " (moves a little)" or "")) -- D-333 (audit R9); D-368
     if RG.guideOnly(b) and a.first then a.labLine = "Times from guides / another guild's kill, not your logs: no bars until your own pulls are measured." end
+    if b.timerSrc == "public" and a.first and not a.labT then a.labLine = "Times from 10-11 public kills (wowforeverprogress.com, 17-24 Dec), not your logs: bars show a window, your own pulls replace them." end -- D-368
     -- D-332 (audit R12): how sure the time is: pulls measured and the first cast's earliest..latest in your logs
     local lt = a.labT
     if lt and lt.firstMin and lt.firstMax then

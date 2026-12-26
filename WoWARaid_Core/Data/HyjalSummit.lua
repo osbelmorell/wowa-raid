@@ -3,9 +3,9 @@
 -- Sources: research H206 and docs/raid/hyjal-research.md. No Hyjal pulls in your logs yet, so WHAT a boss does comes from
 -- the guides (SECONDARY) checked against each other, the 10-17 Dec hotfixes and the client's spell text (7 spells
 -- VERIFIED-LOCAL). Where guides disagree the page says how it was settled (section 4 there).
--- No timers on purpose (D-293): no source gives a first cast after the pull, and lessons.md 2026-12-16 says guide timers
--- are not trusted on Forever. Intervals stay in the text as "about every N s (guides)". Abilities are cards with no time
--- (`abilities`, same entry shape as a timer without at / first). Same fields as Data\BarrowDeeps.lua otherwise.
+-- Timers (D-368, replaces D-293's "no timers"): first cast + interval measured from 10-11 public kills per boss (wowforeverprogress.com,
+-- H239, SECONDARY; its Chillhowl numbers match your logs, H183), at the bottom of this file (PUBLIC); bars are windows (est, sure,
+-- jit). Abilities stay cards (`abilities`); the timers take their text, spell and who from them. Same fields as Data\BarrowDeeps.lua.
 local ADDON_NAME, ns = ...
 
 local TANK = { "tank" }
@@ -836,3 +836,68 @@ ns.RegisterRaid("hyjal", {
     },
   },
 })
+
+-- D-368 (user: "Build both", after research H239): timers for all 13 bosses from wowforeverprogress.com "tactics" pages, measured
+-- from 10-11 public Warcraft Logs kills each (17-24 Dec, after the 16 Dec nerfs; read 2026-12-26). SECONDARY, but the same pages'
+-- Chillhowl numbers match your own logs (H183), so they replace D-293's "no timers" until your own Hyjal pulls are measured.
+-- { name, first cast (s), every (s) or nil = once, severity, who, say }. Casts every 6 s or less are left out (alert budget, raid
+-- plan step 2), except the start of one that matters ("starts" lines). Card text / spell / who come from the abilities above.
+local T = TANK
+local PUBLIC = {
+  bandalar = { { "Wild Slash", 14, 20, "High", T }, { "Force of Nature", 21, 51, "Medium" }, { "Lunar Guidance", 44, 63, "Low", nil, { all = "Baelin Ashleaf buffs Bandalar" } },
+    { "Entangling Roots", 49, 61, "Medium" }, { "Heaven's Wrath", 52, 61, "High" } },
+  decay = { { "Putrid Strike", 8, 13, "Medium", T, { tank = "Tank hit" } }, { "Mycosis", 11, 12, "High" }, { "Rotting Breath", 16, 19, "High", T },
+    { "Spore Explosion", 33, 44, "High" } },
+  battalion = { { "Chaos Brand", 7, 23, "Low" }, { "Fel Kindling", 15, 204, "Medium" }, { "Curse of the Mountain", 59, 16, "Low" },
+    { "Boulder Toss", 66, nil, "High", nil, { all = "Basaltus starts Boulder Toss (every ~3 s)" } }, { "Avalanche Wave", 81, 30, "Medium" },
+    { "Phasic Rend", 132, 9, "Medium", T }, { "Arcane Bloom", 137, 6, "Low" }, { "Prismatic Aegis", 155, 92, "High" } },
+  sylvestris = { { "Ricochet", 13, 11, "High" }, { "Charged Shot", 16, 18, "Medium", T }, { "Rain of Arrows", 25, 23, "Medium" },
+    { "Storm Leap", 70, 16, "High" }, { "Rupture", 70, 11, "Medium", T }, { "Ruination", 72, 24, "Medium" },
+    { "Lightning Aura", 119, nil, "Medium", nil, { all = "Stormwraith's aura: stay 10+ yd from it" } } },
+  gloomlurker = { { "Gruesome Wail", 19, 18, "High" }, { "Beseech the Mists", 33, 44, "Medium" },
+    { "Writhing Agony", 33, 44, "High", nil, { all = "Whole raid hurts for ~19 s", healer = "Raid damage ~19 s: healing cooldowns" } },
+    { "Renewing Fog", 34, 44, "Low" }, { "Mournful Blow", 35, 35, "Low", T } },
+  gharalis = { { "Rotting Spit", 11, 6, "Medium" }, { "Boiling Scream", 14, 33, "High" }, { "Reeking Miasma", 14, 19, "Medium" },
+    { "Vicious Bite", 21, 22, "Medium", T }, { "Unstable Possession", 105, nil, "Medium" } },
+  kathris = { { "Shrouding Bolt", 6, 35, "Medium", T }, { "Tortured Mind", 16, 70, "Medium" },
+    { "Haunt", 23, 50, "High", nil, { all = "Haunt on ~10 players for 5 s", healer = "Haunt: ~10 players, 5 s" } }, { "Soul Tether", 47, 70, "Medium" },
+    { "Soul Vigor", 54, 70, "Low", nil, { all = "Kathris gains a stacking buff" } },
+    { "Shadow Vent", 55, nil, "Medium", nil, { all = "Shadow Vent starts (every ~3 s)" } },
+    { "Malady", 213, nil, "High", nil, { all = "Fragmented Souls: kill them now" } } },
+  anara = { { "Lunar Fire", 10, 33, "Low" }, { "Lunar Mark", 14, 23, "High" }, { "Starfall", 21, 18, "Low" }, { "Lunar Cascade", 65, nil, "High" },
+    { "Umbral Mark", 83, 32, "Low" }, { "Singularity", 142, nil, "High", nil, { all = "Singularity starts: raid damage every ~3 s from here" } } },
+  minderel = { { "Lucent Beam", 17, 6, "Low" }, { "Lunar Rage", 32, 29, "Low" }, { "Faerie Fire", 169, 31, "Low", T, { tank = "Faerie Fire on you" } },
+    { "Moonfire", 173, 23, "High", nil, { all = "Moonfire waves (7 players) once Minderel joins" } }, { "Cyclone", 176, 23, "Medium" },
+    { "Prismatic Affliction", 273, 47, "Medium" } },
+  stillwind = { { "Multi-Shot", 11, 20, "Medium" }, { "Serrated Barb", 16, 32, "High" },
+    { "Frosted Armaments", 46, 92, "Medium", nil, { all = "Frost blades for ~46 s" } }, { "Freezing Arrow", 56, 19, "Low" }, { "Howling Wind", 60, 29, "Medium" },
+    { "Freezing Trap", 62, nil, "Medium" }, { "Fiery Armaments", 92, 92, "Medium", nil, { all = "Fire blades for ~46 s" } },
+    { "Enrage", 221, nil, "High", nil, { all = "Enrage: burn him now" } } },
+  council = { { "Moonfire", 7, 17, "Low" }, { "Barkskin", 11, 21, "Low", nil, { all = "Elder Sendariel Barkskin (~9 s)" } },
+    { "Rejuvenation", 11, 21, "Low", nil, { all = "Mave Whisperwind heals over time" } }, { "Starsurge", 21, 23, "Medium" }, { "Hurricane", 33, 34, "Medium" },
+    { "Mass Insect Swarm", 47, 46, "High" } },
+  nythus = { { "Emerald Lightning", 12, 16, "Low" }, { "Breath of Decay", 16, 18, "Medium" }, { "Unstable Dream", 58, nil, "Medium" },
+    { "Dreamless Waking", 88, nil, "Medium" } },
+  wildking = { { "Spider Form", 24, 118, "Medium", nil, { all = "Spider Form (~22 s)" } }, { "Malignancy", 36, 21, "Medium" },
+    { "Dreamfall", 53, nil, "High", nil, { all = "Dreamfall starts: raid damage every ~3 s", healer = "Dreamfall starts: raid healing" } },
+    { "Thunder Lizard Form", 59, 83, "Medium", nil, { all = "Lizard form (~30 s): spread for Chain Lightning" } }, { "Chain Lightning", 67, 12, "Medium" },
+    { "Savage Slam", 74, 11, "Low" }, { "Dread Raven Form", 104, 99, "Medium", nil, { all = "Raven form (~30 s): 30+ yd from him" } },
+    { "Dire Laceration", 118, 18, "High", T }, { "Dreadful Screech", 120, 81, "Medium" } },
+}
+local HYJAL = ns.RaidData.hyjal -- registered above (by reference): add the timers to it
+for _, b in ipairs(HYJAL and HYJAL.bosses or {}) do
+  local list = PUBLIC[b.key]
+  if list then
+    local byName = {}
+    for _, a in ipairs(b.abilities or {}) do byName[a.name:lower()] = a end
+    b.timers, b.timerSrc = {}, "public"
+    for _, r in ipairs(list) do
+      local a = byName[r[1]:lower()] or {}
+      local e = { name = r[1], spell = a.spell, icon = a.icon, sev = r[4] or a.sev, who = r[5] or a.who, say = r[6] or a.say, est = true }
+      if r[3] then e.first, e.every, e.upto, e.sure, e.jit = r[2], r[3], 480, r[2] + r[3], math.max(2, r[3] * 0.1)
+      else e.at = { r[2] } end
+      b.timers[#b.timers + 1] = e
+    end
+  end
+end
+if HYJAL then HYJAL.status = "timers from 10-11 public kills per boss (wowforeverprogress.com, 17-24 Dec); tactics from guides (H206); no pulls in your logs yet" end
