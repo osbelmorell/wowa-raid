@@ -2,7 +2,7 @@
 ## Title: WoWA Raid
 ## Notes: Raid assistant for WoW: Forever (Raid Journal, boss cards, timers, raid helper, fight reviews). Works only for members of the guilds in Data\Guilds.lua.
 ## Author: osbel
-## Version: 1.7.2
+## Version: 1.9.0
 
 Data\Guilds.lua
 Gate.lua

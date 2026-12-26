@@ -278,6 +278,329 @@ local function mapFloors()
   return fl
 end
 ns.RaidMapFloors = mapFloors
+-- D-365: room plan from your logs (ns.RaidLab.plans[key], tools\raidlab): the game has no map picture for Barrow Deeps (map id
+-- 0 in the logs), so the room is drawn from where your raid stood: lighter = stood there more. North is up (H235). The usual
+-- spot of each role (role icon + name), the boss's start (gold diamond), the latest deaths (red), a 10-yard scale.
+local PLAN_ROLE = {
+  { k = "tank", t = "Tanks", atlas = "roleicon-tiny-tank" }, { k = "melee", t = "Melee", atlas = "roleicon-tiny-dps" },
+  { k = "ranged", t = "Ranged", atlas = "roleicon-tiny-dps" }, { k = "healer", t = "Healers", atlas = "roleicon-tiny-healer" },
+}
+local PLAN_A = { ["1"] = 0.10, ["2"] = 0.22, ["3"] = 0.38 }
+local function planFor(key) return ns.RaidLab and ns.RaidLab.plans and ns.RaidLab.plans[key] end
+local function drawPlan(V, plan, h)
+  local St = ns.Style
+  V.cells, V.marks, V.dots = V.cells or {}, V.marks or {}, V.dots or {}
+  local maxH = 440
+  local aw = PANE_W
+  local ah = math.floor(aw * plan.h / plan.w + 0.5)
+  if ah > maxH then aw = math.floor(aw * maxH / ah + 0.5); ah = maxH end
+  V.art:ClearAllPoints()
+  V.art:SetPoint("TOPLEFT", V, "TOPLEFT", math.floor((PANE_W - aw) / 2), -h)
+  V.art:SetSize(aw, ah)
+  V.art:Show()
+  V.none:Hide()
+  local cw, chh = aw / plan.cols, ah / plan.rows
+  local nc = 0
+  for r, row in ipairs(plan.grid or {}) do
+    local c = 1
+    while c <= #row do
+      local ch = row:sub(c, c)
+      local e = c
+      while e < #row and row:sub(e + 1, e + 1) == ch do e = e + 1 end
+      if ch ~= "0" then
+        nc = nc + 1
+        local t = V.cells[nc]
+        if not t then t = V.art:CreateTexture(nil, "BORDER"); V.cells[nc] = t end
+        t:SetColorTexture(0.95, 0.88, 0.70, PLAN_A[ch] or 0.1)
+        t:ClearAllPoints()
+        t:SetPoint("TOPLEFT", V.art, "TOPLEFT", (c - 1) * cw, -(r - 1) * chh)
+        t:SetSize((e - c + 1) * cw, chh)
+        t:Show()
+      end
+      c = e + 1
+    end
+  end
+  for i = nc + 1, #V.cells do V.cells[i]:Hide() end
+  local function clamp(x) return math.max(0.02, math.min(0.98, x)) end
+  -- deaths: small red squares
+  local nd = 0
+  for _, d in ipairs(plan.deaths or {}) do
+    nd = nd + 1
+    local t = V.dots[nd]
+    if not t then t = V.art:CreateTexture(nil, "ARTWORK"); V.dots[nd] = t end
+    t:SetColorTexture(1, 0.3, 0.25, 0.9)
+    t:SetSize(6, 6)
+    t:ClearAllPoints()
+    t:SetPoint("CENTER", V.art, "TOPLEFT", clamp(d.u) * aw, -clamp(d.v) * ah)
+    t:Show()
+  end
+  for i = nd + 1, #V.dots do V.dots[i]:Hide() end
+  -- role spots and the boss
+  local nm = 0
+  local function mark()
+    nm = nm + 1
+    local m = V.marks[nm]
+    if not m then
+      m = CreateFrame("Frame", nil, V.art)
+      m:SetSize(24, 24)
+      m.bg = m:CreateTexture(nil, "BACKGROUND")
+      m.bg:SetAllPoints(m)
+      m.bg:SetColorTexture(0, 0, 0, 0.75)
+      m.icon = m:CreateTexture(nil, "ARTWORK")
+      m.icon:SetPoint("CENTER")
+      m.icon:SetSize(18, 18)
+      m.txt = m:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      m.txt:SetPoint("TOP", m, "BOTTOM", 0, -2)
+      V.marks[nm] = m
+    end
+    m:SetFrameLevel(V.art:GetFrameLevel() + 2)
+    return m
+  end
+  for _, rr in ipairs(PLAN_ROLE) do
+    local s = plan.spots and plan.spots[rr.k]
+    if s then
+      local m = mark()
+      m.icon:SetAtlas(rr.atlas)
+      m.icon:Show()
+      m.bg:SetColorTexture(0, 0, 0, 0.75)
+      m.txt:SetText(rr.t)
+      m.txt:SetTextColor(1, 1, 1)
+      m:ClearAllPoints()
+      m:SetPoint("CENTER", V.art, "TOPLEFT", clamp(s.u) * aw, -clamp(s.v) * ah)
+      m:Show()
+    end
+  end
+  if plan.boss then
+    local m = mark()
+    m.icon:Hide()
+    m.bg:SetColorTexture(St.GOLD[1], St.GOLD[2], St.GOLD[3], 0.9)
+    m.txt:SetText("Boss")
+    m.txt:SetTextColor(St.GOLD[1], St.GOLD[2], St.GOLD[3])
+    m:ClearAllPoints()
+    m:SetPoint("CENTER", V.art, "TOPLEFT", clamp(plan.boss.u) * aw, -clamp(plan.boss.v) * ah)
+    m:Show()
+  end
+  for i = nm + 1, #V.marks do V.marks[i]:Hide() end
+  -- north + 10-yard scale
+  V.north = V.north or V.art:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+  V.north:SetText("North")
+  V.north:ClearAllPoints()
+  V.north:SetPoint("TOP", V.art, "TOP", 0, -4)
+  V.north:Show()
+  V.scale = V.scale or V.art:CreateTexture(nil, "OVERLAY")
+  V.scale:SetColorTexture(1, 1, 1, 0.8)
+  V.scale:SetSize(math.max(4, 10 / plan.w * aw), 2)
+  V.scale:ClearAllPoints()
+  V.scale:SetPoint("BOTTOMLEFT", V.art, "BOTTOMLEFT", 8, 10)
+  V.scale:Show()
+  V.scaleT = V.scaleT or V.art:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  V.scaleT:SetText("10 yd")
+  V.scaleT:ClearAllPoints()
+  V.scaleT:SetPoint("BOTTOMLEFT", V.scale, "TOPLEFT", 0, 2)
+  V.scaleT:Show()
+  return h + ah
+end
+local function hidePlan(V)
+  for _, t in ipairs(V.cells or {}) do t:Hide() end
+  for _, t in ipairs(V.dots or {}) do t:Hide() end
+  for _, t in ipairs(V.marks or {}) do t:Hide() end
+  if V.north then V.north:Hide(); V.scale:Hide(); V.scaleT:Hide() end
+end
+-- D-366: walkthrough = your fastest kill replayed on the room plan (plan.replay from tools\raidlab, every 2 s): each raider as
+-- their class icon moving where they really stood (you with a gold frame), the boss as a gold square, a red mark where someone
+-- died; the boss's casts as captions with what your role does. Play / Pause, Restart, -10 s / +10 s, speed, "My role only".
+-- OnUpdate drives it and stops by itself while the journal is hidden (H214); class circles + CLASS_ICON_TCOORDS (H24).
+local WALK_CIRCLES = "Interface/TargetingFrame/UI-Classes-Circles"
+local WALK_SPEEDS = { 1, 2, 4 }
+local function walkParse(rp)
+  if rp.parsed then return rp.parsed end
+  local function track(p)
+    local t = {}
+    if type(p) ~= "string" then return t end
+    for i = 0, math.floor(#p / 6) - 1 do
+      t[#t + 1] = { tonumber(p:sub(i * 6 + 1, i * 6 + 3)) / 999, tonumber(p:sub(i * 6 + 4, i * 6 + 6)) / 999 }
+    end
+    return t
+  end
+  local P = { units = {}, boss = track(rp.boss) }
+  for _, un in ipairs(rp.units or {}) do P.units[#P.units + 1] = { n = un.n, c = un.c, r = un.r, d = un.d, tr = track(un.p) } end
+  rp.parsed = P
+  return P
+end
+local function walkAt(tr, t, dt)
+  if #tr == 0 then return nil end
+  local f = t / dt
+  local i = math.floor(f)
+  local a, b = tr[math.min(#tr, i + 1)], tr[math.min(#tr, i + 2)]
+  local k = f - i
+  return a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k
+end
+local function walkButton(V, txt, w, fn)
+  local b = CreateFrame("Button", nil, V, "UIPanelButtonTemplate")
+  ns.Style.SkinButton(b)
+  b:SetSize(w, 24)
+  b:SetText(txt)
+  b:SetScript("OnClick", fn)
+  return b
+end
+local function walkTips(bossKey)
+  local tips = {}
+  for _, b in ipairs(raid().bosses or {}) do
+    if b.key == bossKey then
+      for _, a in ipairs(abilitiesOf(b, (ns.RaidRole()))) do tips[a.key] = a.todo end
+    end
+  end
+  return tips
+end
+local function walkDraw(V)
+  local W = V.walk
+  local rp = W.rp
+  if not rp then return end
+  local P = walkParse(rp)
+  local aw, ah = V.art:GetWidth(), V.art:GetHeight()
+  local t = W.t
+  local myRole = ns.RaidRole()
+  local me = UnitName and UnitName("player")
+  for i, un in ipairs(P.units) do
+    local f = W.units[i]
+    if not f then
+      f = CreateFrame("Frame", nil, V.art)
+      f:SetSize(18, 18)
+      f.ring = f:CreateTexture(nil, "BACKGROUND")
+      f.ring:SetPoint("CENTER")
+      f.ring:SetSize(22, 22)
+      f.icon = f:CreateTexture(nil, "ARTWORK")
+      f.icon:SetAllPoints(f)
+      f.name = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      f.name:SetPoint("TOP", f, "BOTTOM", 0, -1)
+      f.dead = V.art:CreateTexture(nil, "ARTWORK")
+      f.dead:SetSize(8, 8)
+      f.dead:SetColorTexture(1, 0.3, 0.25, 0.9)
+      W.units[i] = f
+    end
+    local tc = un.c and un.c ~= "" and CLASS_ICON_TCOORDS and CLASS_ICON_TCOORDS[un.c]
+    if tc then f.icon:SetTexture(WALK_CIRCLES); f.icon:SetTexCoord(tc[1], tc[2], tc[3], tc[4])
+    else f.icon:SetTexCoord(0, 1, 0, 1); f.icon:SetColorTexture(0.55, 0.55, 0.6, 1) end
+    local mine = un.n == me
+    f.ring:SetColorTexture(ns.Style.GOLD[1], ns.Style.GOLD[2], ns.Style.GOLD[3], 1)
+    f.ring:SetShown(mine)
+    f.name:SetText(un.n)
+    f:SetFrameLevel(V.art:GetFrameLevel() + (mine and 5 or 4))
+    local u, v = walkAt(un.tr, math.min(t, un.d or t), rp.dt)
+    local dim = W.focus and un.r ~= myRole and not mine
+    if u then
+      local x, y = u * aw, -v * ah
+      if un.d and t >= un.d then
+        f:Hide()
+        f.dead:ClearAllPoints(); f.dead:SetPoint("CENTER", V.art, "TOPLEFT", x, y); f.dead:Show()
+      else
+        f.dead:Hide()
+        f:ClearAllPoints(); f:SetPoint("CENTER", V.art, "TOPLEFT", x, y)
+        f:SetAlpha(dim and 0.3 or 1)
+        f:Show()
+      end
+    else f:Hide(); f.dead:Hide() end
+  end
+  for i = #P.units + 1, #W.units do W.units[i]:Hide(); W.units[i].dead:Hide() end
+  local bu, bv = walkAt(P.boss, t, rp.dt)
+  if bu then
+    W.boss:ClearAllPoints(); W.boss:SetPoint("CENTER", V.art, "TOPLEFT", bu * aw, -bv * ah); W.boss:Show()
+  else W.boss:Hide() end
+  -- caption: the boss's latest cast (shown 6 s) and what your role does
+  local cap
+  for _, c in ipairs(rp.casts or {}) do
+    if c.t <= t and t - c.t <= 6 then cap = c end
+    if c.t > t then break end
+  end
+  W.clock:SetText(("%s / %s"):format(clock(t), clock(rp.dur)))
+  if cap then
+    local tip = W.tips[cap.n:lower()]
+    W.cap:SetText(("%s%s|r at %s%s"):format(C_ROLE, cap.n, clock(cap.t), tip and tip ~= "" and (": " .. tip) or ""))
+  else W.cap:SetText(C_MUTED .. "Watch where each class goes; the boss's casts show here.|r") end
+end
+local function walkSetPlay(V, on)
+  local W = V.walk
+  W.playing = on
+  W.play:SetText(on and "Pause" or "Play")
+end
+local function drawWalk(V, plan, bossKey, y)
+  local St = ns.Style
+  local rp = plan.replay
+  local W = V.walk
+  if not W then
+    W = { units = {}, t = 0, speed = 1 }
+    V.walk = W
+    W.bar = CreateFrame("Frame", nil, V)
+    W.bar:SetSize(PANE_W, 24)
+    W.play = walkButton(W.bar, "Play", 70, function()
+      if W.t >= (W.rp and W.rp.dur or 0) then W.t = 0 end
+      walkSetPlay(V, not W.playing)
+    end)
+    W.play:SetPoint("LEFT", W.bar, "LEFT", 0, 0)
+    W.back = walkButton(W.bar, "-10 s", 56, function() W.t = math.max(0, W.t - 10); walkDraw(V) end)
+    W.back:SetPoint("LEFT", W.play, "RIGHT", 8, 0)
+    W.fwd = walkButton(W.bar, "+10 s", 56, function() W.t = math.min(W.rp.dur, W.t + 10); walkDraw(V) end)
+    W.fwd:SetPoint("LEFT", W.back, "RIGHT", 8, 0)
+    W.restart = walkButton(W.bar, "Restart", 70, function() W.t = 0; walkDraw(V) end)
+    W.restart:SetPoint("LEFT", W.fwd, "RIGHT", 8, 0)
+    W.spd = walkButton(W.bar, "Speed 1x", 80, function(self)
+      local n = 1
+      for i, s in ipairs(WALK_SPEEDS) do if s == W.speed then n = i % #WALK_SPEEDS + 1 end end
+      W.speed = WALK_SPEEDS[n]
+      self:SetText(("Speed %dx"):format(W.speed))
+    end)
+    W.spd:SetPoint("LEFT", W.restart, "RIGHT", 8, 0)
+    W.foc = walkButton(W.bar, "My role only", 104, function(self)
+      W.focus = not W.focus
+      St.SetSelected(self, W.focus)
+      walkDraw(V)
+    end)
+    W.foc:SetPoint("LEFT", W.spd, "RIGHT", 8, 0)
+    W.clock = W.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    W.clock:SetPoint("RIGHT", W.bar, "RIGHT", -4, 0)
+    W.cap = V:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+    W.cap:SetWidth(PANE_W)
+    W.cap:SetJustifyH("LEFT")
+    W.boss = CreateFrame("Frame", nil, V.art)
+    W.boss:SetSize(20, 20)
+    W.boss.bg = W.boss:CreateTexture(nil, "ARTWORK")
+    W.boss.bg:SetAllPoints(W.boss)
+    W.boss.bg:SetColorTexture(St.GOLD[1], St.GOLD[2], St.GOLD[3], 0.95)
+    W.boss.txt = W.boss:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    W.boss.txt:SetPoint("TOP", W.boss, "BOTTOM", 0, -1)
+    W.boss.txt:SetText("Boss")
+    W.driver = CreateFrame("Frame", nil, V)
+    W.driver:SetScript("OnUpdate", function(_, el)
+      if not W.playing or not W.rp then return end
+      W.t = W.t + el * W.speed
+      if W.t >= W.rp.dur then W.t = W.rp.dur; walkSetPlay(V, false) end
+      walkDraw(V)
+    end)
+  end
+  if W.key ~= bossKey then
+    W.key, W.rp, W.t = bossKey, rp, 0
+    W.tips = walkTips(bossKey)
+    walkSetPlay(V, false)
+  end
+  W.boss:SetFrameLevel(V.art:GetFrameLevel() + 6)
+  W.bar:ClearAllPoints()
+  W.bar:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 8))
+  W.bar:Show()
+  W.cap:ClearAllPoints()
+  W.cap:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 8 + 24 + 8))
+  W.cap:Show()
+  W.driver:Show()
+  walkDraw(V)
+  return 8 + 24 + 8 + 36
+end
+local function hideWalk(V)
+  local W = V.walk
+  if not W then return end
+  walkSetPlay(V, false)
+  W.bar:Hide(); W.cap:Hide(); W.boss:Hide(); W.driver:Hide()
+  for _, f in ipairs(W.units) do f:Hide(); f.dead:Hide() end
+  W.key = nil
+end
 local function drawMap(bossKey, y)
   local St = ns.Style
   local V = mapView
@@ -298,6 +621,21 @@ local function drawMap(bossKey, y)
   V:SetWidth(PANE_W)
   V:Show()
   local floors = mapFloors()
+  local plan = planFor(bossKey) -- D-365: no game map -> the room plan from your logs
+  if #floors == 0 and plan then
+    for _, b in ipairs(V.btns) do b:Hide() end
+    for _, t in ipairs(V.tiles) do t:Hide() end
+    for _, p in ipairs(V.pins) do p:Hide() end
+    local ph = drawPlan(V, plan, 0)
+    if plan.replay then -- D-366: the walkthrough under the plan; the static marks give way to the moving raid
+      for _, t in ipairs(V.marks or {}) do t:Hide() end
+      for _, t in ipairs(V.dots or {}) do t:Hide() end
+      ph = ph + drawWalk(V, plan, bossKey, ph)
+    else hideWalk(V) end
+    V:SetHeight(ph)
+    return ph
+  end
+  hidePlan(V); hideWalk(V)
   local spots = ns.db and ns.db.bossSpot or {}
   local spot = spots[bossKey]
   local cur
@@ -724,7 +1062,21 @@ local function renderBoss(L, b)
     L[#L + 1] = C_MUTED .. "Times are from the pull. \"estimated\" = it moves a few seconds; \"it drifts\" = after that time the bar shows a window, not an exact second.|r"
   elseif tab == "map" then
     local r = raid()
-    if #mapFloors() == 0 then
+    local plan = planFor(b.key) -- D-365
+    if #mapFloors() == 0 and plan then
+      L[#L + 1] = { map = b.key }
+      local rp = plan.replay
+      if rp then -- D-366
+        L[#L + 1] = ("Walkthrough: your fastest kill (%s, %s) replayed on the room, every raider as their class icon where they really stood (you in a gold frame). "
+          .. "Press Play; captions show each boss cast and what your role does. \"My role only\" dims the rest; red = someone died there."):format(clock(rp.dur), (rp.when or ""):match("^(%d+/%d+)") or "")
+      else
+        L[#L + 1] = ("Room plan from your combat logs: where your raid stood in %d pulls (lighter = stood there more). North is up. "
+          .. "Icons = where each role usually stood; gold = where the boss starts; red dots = the latest deaths."):format(plan.pulls)
+      end
+      local sp = {}
+      for _, rr in ipairs(PLAN_ROLE) do local s = plan.spots and plan.spots[rr.k]; if s then sp[#sp + 1] = ("%s spread about %d yd"):format(rr.t, s.yd) end end
+      if #sp > 0 then L[#L + 1] = C_MUTED .. table.concat(sp, " · ") .. ". The game has no map picture for this raid (map id 0 in the logs), so the room is drawn from positions.|r" end
+    elseif #mapFloors() == 0 then
       L[#L + 1] = ("No map yet. Go into %s once: the addon saves its floor maps when you get there (or when you target anything inside). "
         .. "After that the map shows here from anywhere."):format(r.name)
     else
