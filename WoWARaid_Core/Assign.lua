@@ -134,7 +134,7 @@ local function logRoster()
   for _, pl in ipairs(night.players) do
     if pl.name and not seen[pl.name] then
       seen[pl.name] = true
-      out[#out + 1] = { name = pl.name, cls = pl.cls or "", role = pl.role or "dps" }
+      out[#out + 1] = { name = pl.name, cls = pl.cls or "", role = pl.role or "dps", pulls = pl.pulls, deaths = pl.deaths, hps = pl.hps, dps = pl.dps }
     end
   end
   if #out == 0 then return nil end
@@ -326,44 +326,82 @@ function A.Sample()
 end
 
 
--- An example for one boss, from what we already have (D-360): the players of your last logged raid night (Raid Lab) in
--- their logged roles, and the boss's jobs, win line and tank / healer pairs from the Raid Journal's Lead tab (Data\*.lua).
--- Melee or ranged is guessed from the class (Shaman / Druid damage could be either: check them).
+-- An example for one boss, from what we already have (D-360, D-362): the players of your last logged raid night (Raid Lab)
+-- in their logged roles, and the boss's jobs, win line and targets from the Raid Journal's Lead tab (Data\*.lua). Returns
+-- the text and meta = { [name] = { cls, why = { [spot] = "why this player has this spot" } } } for the board.
+-- Melee or ranged is guessed from the class (Shaman / Druid damage could be either: the reason says so).
 local MELEE_CLS = { ROGUE = true, WARRIOR = true, PALADIN = true }
 local RANGED_CLS = { HUNTER = true, MAGE = true, WARLOCK = true, PRIEST = true }
+local function cname(c) c = c or ""; if c == "" then return "Unknown class" end return c:sub(1, 1) .. c:sub(2):lower() end
+A.ClassName = cname
 function A.Example(key)
   local b = key and ns.RaidBossByKey(key)
   if not b then return nil, "Pick a boss first." end
   local R, label = logRoster()
   if not R then return nil, "No raid in your logs yet: after a raid with /combatlog on, run Raid Report.cmd." end
+  label = label or "your last raid"
   local job = {}
   for _, j in ipairs(b.lead and b.lead.jobs or {}) do job[j[1]] = j[2] end
+  local target = (b.targets and b.targets[1]) or b.name
+  local meta = {}
+  local function why(pl, spot, text)
+    meta[pl.name] = meta[pl.name] or { cls = pl.cls, why = {} }
+    meta[pl.name].why[spot] = text
+  end
   local tanks, heals, dps, inRoster = {}, {}, {}, {}
   for _, pl in ipairs(R) do
-    inRoster[pl.name] = true
+    inRoster[pl.name] = pl
     if pl.role == "tank" then tanks[#tanks + 1] = pl
     elseif pl.role == "healer" then heals[#heals + 1] = pl
     else dps[#dps + 1] = pl end
   end
+  -- T1 = the tank who died least per pull; H1 (on the tanks) = the healer who healed most
+  local function deathRate(pl) return (pl.deaths or 0) / math.max(1, pl.pulls or 1) end
+  table.sort(tanks, function(x, y) return deathRate(x) < deathRate(y) end)
+  table.sort(heals, function(x, y) return (x.hps or 0) > (y.hps or 0) end)
   local L = { ("Assignments: %s v1"):format(b.name) }
+  local needT = b.tanks or ((job["Tank 2"] and 2) or 1)
   for i, pl in ipairs(tanks) do
-    L[#L + 1] = ("T%d %s: %s"):format(i, pl.name, job["Tank " .. i]
+    local spot = "T" .. i
+    L[#L + 1] = ("%s %s: %s"):format(spot, pl.name, job["Tank " .. i]
       or (i == 1 and "tank the boss" or "off-tank: stay ready to taunt if T1 dies"))
+    local base = ("Tanked on %s (%s, %d death(s) in %d pulls)."):format(label, cname(pl.cls), pl.deaths or 0, pl.pulls or 0)
+    if i == 1 and #tanks > 1 then base = base .. " T1: died least of the tanks." end
+    if i > needT then base = base .. (" This boss needs %d tank(s): kept as backup."):format(needT) end
+    why(pl, spot, base)
   end
   for i, pl in ipairs(heals) do
-    L[#L + 1] = ("H%d %s: %s"):format(i, pl.name, job["Healer " .. i] or (i == 1 and "heal the tanks" or "heal the raid"))
+    local spot = "H" .. i
+    L[#L + 1] = ("%s %s: %s"):format(spot, pl.name, job["Healer " .. i] or (i == 1 and "heal the tanks" or "heal the raid"))
+    why(pl, spot, ("Healed on %s (%s, %d per second)."):format(label, cname(pl.cls), math.floor((pl.hps or 0) + 0.5))
+      .. ((i == 1 and #heals > 1) and " H1: healed most of the healers." or ""))
   end
   local m, r, d = 0, 0, 0
   for _, pl in ipairs(dps) do
-    local melee = MELEE_CLS[pl.cls] or (not RANGED_CLS[pl.cls] and not job.Ranged and job.Melee ~= nil)
-    if melee and job.Melee then m = m + 1; L[#L + 1] = ("M%d %s: %s"):format(m, pl.name, job.Melee)
-    elseif not melee and job.Ranged then r = r + 1; L[#L + 1] = ("R%d %s: %s"):format(r, pl.name, job.Ranged)
-    else d = d + 1; L[#L + 1] = ("DPS%d %s: full damage on %s"):format(d, pl.name, b.name) end
+    local isM, isR = MELEE_CLS[pl.cls], RANGED_CLS[pl.cls]
+    local flex = not isM and not isR
+    local melee = isM or (flex and not job.Ranged and job.Melee ~= nil)
+    local spot, text
+    if melee and job.Melee then m = m + 1; spot, text = "M" .. m, job.Melee
+    elseif not melee and job.Ranged then r = r + 1; spot, text = "R" .. r, job.Ranged
+    else d = d + 1; spot, text = "DPS" .. d, "full damage on " .. target end
+    L[#L + 1] = ("%s %s: %s"):format(spot, pl.name, text)
+    local kind = isM and "melee class" or isR and "ranged class" or "could be melee or ranged: check"
+    local res = ("Damage on %s (%s, %s)."):format(label, cname(pl.cls), kind)
+    if spot:find("^DPS") then
+      res = res .. (" This boss has no %s job, so damage on %s (its first target)."):format(melee and "melee" or "ranged", target)
+    end
+    why(pl, spot, res)
   end
   if job.Curers then -- the players who cured poison or disease in your logs (Raid Lab), if they were there that night
     local c = 0
     for _, cu in ipairs(ns.RaidLab.cures or {}) do
-      if inRoster[cu.name] then c = c + 1; L[#L + 1] = ("Cure%d %s: %s (%s)"):format(c, cu.name, job.Curers, cu.spells or "cure") end
+      local pl = inRoster[cu.name]
+      if pl then
+        c = c + 1
+        L[#L + 1] = ("Cure%d %s: %s (%s)"):format(c, cu.name, job.Curers, cu.spells or "cure")
+        why(pl, "Cure" .. c, ("Cured in your logs (%s)."):format(cu.spells or "cure"))
+      end
     end
   end
   if b.lead and b.lead.win then L[#L + 1] = "all: " .. b.lead.win end
@@ -371,9 +409,8 @@ function A.Example(key)
     L[#L + 1] = job["Tank 2"] and "if T2 dies: T1 tanks alone, no more swaps" or "if T1 dies: T2 taunts the boss"
   end
   if #heals >= 2 then L[#L + 1] = "if H1 dies: H2 heals the tanks first" end
-  L[#L + 1] = ("# Example from your logs: the players of %s in their logged roles, jobs from the Raid Journal's Lead tab."):format(label or "your last raid")
-  L[#L + 1] = "# Melee / ranged is guessed from the class: check Shaman and Druid damage dealers. Lines starting with # stay with you."
-  return table.concat(L, "\n")
+  L[#L + 1] = ("# Example from your logs (%s). Hover a player on the board to see why they got their spot."):format(label)
+  return table.concat(L, "\n"), meta
 end
 
 -- the bosses with a Lead tab, every raid, for the boss menu: { key, name, raid }
@@ -409,6 +446,17 @@ end)
 local win, card
 local previewNext, pretendReceived -- test mode helpers, defined below the card
 
+-- why each player has their spot (from Example from logs), per boss; the board shows it, it is never sent
+function A.SetMeta(boss, meta)
+  if not (ns.db and boss) then return end
+  ns.db.assignMeta = ns.db.assignMeta or {} -- not-a-setting: why each player got their spot, per boss
+  ns.db.assignMeta[lower(boss)] = meta
+end
+function A.Meta(boss)
+  return boss and ns.db and ns.db.assignMeta and ns.db.assignMeta[lower(boss)] or nil
+end
+function A.Win() return win end
+
 local function setStatus(msg, bad)
   if not win then return end
   win.status:SetText(msg or "")
@@ -420,25 +468,26 @@ local function buildWindow()
   local St = ns.Style
   win = CreateFrame("Frame", "WoWAssistantRaidAssign", UIParent, "PortraitFrameTemplate")
   ns.Style.SkinWindow(win)
-  win:SetSize(600, 530)
+  win:SetSize(900, 600)
   win:SetPoint("CENTER", UIParent, "CENTER", 0, 40)
   win:SetFrameStrata("HIGH")
   if win.SetTitle then win:SetTitle("Raid assignments") end
   ns.MakeMovable(win, "raidassign")
   table.insert(UISpecialFrames, "WoWAssistantRaidAssign")
 
-  win.head = St.Headline(win, 600 - 24 - 124)
+  win.head = St.Headline(win, 900 - 24 - 124)
   win.head:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -36)
 
   local well = CreateFrame("Frame", nil, win)
   well:SetPoint("TOPLEFT", win, "TOPLEFT", 12, -100)
-  well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, 108)
+  well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, 84)
   win.well = well
   well.tex = well:CreateTexture(nil, "BACKGROUND")
   well.tex:SetAllPoints(well)
   well.tex:SetColorTexture(0, 0, 0, 0.45)
   well.edges = St.Outline(well, St.EDGE_BTN, "BORDER")
   local sf = CreateFrame("ScrollFrame", nil, win)
+  win.sf = sf
   sf:EnableMouseWheel(true)
   sf:SetScript("OnMouseWheel", function(self, d)
     self:SetVerticalScroll(math.max(0, math.min(self:GetVerticalScrollRange(), self:GetVerticalScroll() - d * 40)))
@@ -448,7 +497,7 @@ local function buildWindow()
   local eb = CreateFrame("EditBox", nil, sf)
   eb:SetMultiLine(true)
   eb:SetFontObject("GameFontHighlight")
-  eb:SetWidth(600 - 28 - 16)
+  eb:SetWidth(900 - 28 - 16)
   eb:SetAutoFocus(false)
   eb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
   eb:SetScript("OnTextChanged", function(self, user) if user then win.saveDraft(self:GetText()) end end)
@@ -493,8 +542,10 @@ local function buildWindow()
       ns.db.assignDrafts[lower(p.boss)] = text
     end
     if win.boss then win.boss:SetValue(p.boss and ("Boss: " .. p.boss) or "Pick a boss") end
+    if A.OnText then A.OnText(text) end -- the board redraws (AssignBoard.lua, D-362)
   end
   local function setText(text) eb:SetText(text); win.saveDraft(text) end
+  win.setText = setText
   local function bossItems()
     local cur = lower(A.Parse(eb:GetText()).boss or "")
     local out = {}
@@ -506,6 +557,7 @@ local function buildWindow()
           setStatus(x.name .. ": your saved text. Example from logs starts it over.")
         else
           local ex, err = A.Example(x.key)
+          if ex then A.SetMeta(x.name, err) end -- err is the meta when it worked
           setText(ex or A.Template(x.name))
           setStatus(ex and (x.name .. ": example from your logs. Check the names and spots, then Send to group.") or err, not ex)
         end
@@ -525,7 +577,9 @@ local function buildWindow()
   local exBtn = button("Example from logs", 140, 0, "Starts this boss's text over: the players of your last logged raid in their roles, and the jobs from the Raid Journal's Lead tab.", function()
     local key = A.KeyFor(A.Parse(eb:GetText()).boss)
     if not key then setStatus("Pick a boss first (the menu on the left).", true) return end
-    local ex, err = A.Example(key)
+    local ex, meta = A.Example(key)
+    local err = not ex and meta or nil
+    if ex then A.SetMeta(A.Parse(ex).boss, meta) end
     if not ex then setStatus(err, true) return end
     setText(ex)
     setStatus("Example from your logs loaded. Check the names and spots, then Send to group.")
@@ -533,6 +587,7 @@ local function buildWindow()
   exBtn:ClearAllPoints()
   exBtn:SetPoint("LEFT", win.boss, "RIGHT", 8, 0)
   exBtn:SetHeight(24)
+  win.exBtn = exBtn
 
   button("Fill from group", 120, 12, "Starts a text with one line per group member. Replace each SPOT with their spot.", function()
     local cur = A.Parse(eb:GetText())
@@ -579,7 +634,9 @@ local function buildWindow()
     if test then
       if A.Parse(eb:GetText()).err then
         local first = A.Bosses()[1]
-        setText((first and A.Example(first.key)) or A.Sample())
+        local ex, meta = A.Example(first and first.key)
+        if ex then A.SetMeta(A.Parse(ex).boss, meta) end
+        setText(ex or A.Sample())
       end
       setStatus("Test mode on. Press Send to group: it goes only to you. Then Preview card.")
     else
@@ -606,6 +663,7 @@ local function buildWindow()
     tx = tx + d[2] + 8
     win.testRow[#win.testRow + 1] = b
   end
+  if A.BuildBoard then A.BuildBoard(win) end -- the board view (AssignBoard.lua, D-362)
   A.Layout()
 end
 
@@ -615,13 +673,22 @@ function A.Layout()
   if win.SetTitle then win:SetTitle(test and "Raid assignments - TEST MODE" or "Raid assignments") end
   win.testBtn:SetText(test and "Test mode: ON" or "Test mode: off")
   for _, b in ipairs(win.testRow) do b:SetShown(test) end
-  win.well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, test and 136 or 108)
+  win.well:SetPoint("BOTTOMRIGHT", win, "BOTTOMRIGHT", -16, test and 112 or 84)
   win.head:SetText(test and "Test mode: pretend raid, sends go only to you."
     or "1 Pick a boss · 2 Check who does what · 3 Send · 4 Raiders accept")
 end
 
 -- preview (test mode): show the card as another player sees it, from the text in the window
 local preview -- { name, text }
+
+-- the card (D-362): your avatar and role, then YOUR JOB, EVERYONE, IF SOMEONE DIES and YOUR TEAM (tanks and healers in
+-- class colour), so a raider reads their part first and knows who heals or tanks them
+local function colored(name, boss)
+  local cls = A.ClassOf and A.ClassOf(name, boss)
+  local c = cls and C_ClassColor and safe(C_ClassColor.GetClassColor, cls)
+  if c and c.r then return ("|cff%02x%02x%02x%s|r"):format(c.r * 255, c.g * 255, c.b * 255, name) end
+  return name
+end
 
 local function fillCard()
   local St = ns.Style
@@ -631,26 +698,59 @@ local function fillCard()
   local p = text and A.Parse(text)
   local body
   card.sub:SetText("")
+  card.role:Hide()
+  if A.Avatar then A.Avatar(card.av, who, A.ClassOf and A.ClassOf(who, p and p.boss)) end
   if not p or p.err then
     card.title:SetText("Your assignments")
     body = "None yet. They show here when your raid lead sends them, or paste them in /wraid assign."
   else
-    card.title:SetText(preview and ("%s's card - %s v%d"):format(who, p.boss, p.ver) or ("Your assignments - %s v%d"):format(p.boss, p.ver))
+    card.title:SetText(preview and ("%s's card"):format(who) or "Your assignments")
     local mine = A.Mine(p, who)
-    local lines = {}
-    for _, m in ipairs(mine) do lines[#lines + 1] = ("%s%s|r: %s"):format(St.HEX.gold, m.label, m.text) end
-    if #lines == 0 then lines[1] = preview and ("Nothing for %s by name."):format(who) or "Nothing for you by name. Ask your raid lead for a spot." end
-    body = table.concat(lines, "\n")
+    local job, all, ifs = {}, {}, {}
+    for _, m in ipairs(mine) do
+      if m.label == "All" then all[#all + 1] = "- " .. m.text
+      elseif m.label:lower():find("^if%s") then ifs[#ifs + 1] = ("%s%s|r: %s"):format(St.HEX.gold, m.label, m.text)
+      else job[#job + 1] = ("%s%s|r %s"):format(St.HEX.gold, m.label, m.text) end
+    end
+    local first = mine[1] and mine[1].label
+    local atlas = A.RoleAtlas and first and A.RoleAtlas(first)
+    if atlas then card.role:SetAtlas(atlas); card.role:Show() end
+    local tanks, heals = {}, {}
+    for _, e in ipairs(p.lines) do
+      if e.kind == "spot" and e.spot:match("^T%d+$") then tanks[#tanks + 1] = colored(e.name, p.boss) .. " (" .. e.spot .. ")" end
+      if e.kind == "spot" and e.spot:match("^H%d+$") then heals[#heals + 1] = colored(e.name, p.boss) .. " (" .. e.spot .. ")" end
+    end
+    local L = {}
+    local function sec(title, list)
+      if #list == 0 then return end
+      if #L > 0 then L[#L + 1] = " " end
+      L[#L + 1] = St.HEX.gold .. title .. "|r"
+      for _, x in ipairs(list) do L[#L + 1] = x end
+    end
+    if #job == 0 then job[1] = preview and ("Nothing for %s by name."):format(who) or "Nothing for you by name. Ask your raid lead for a spot." end
+    sec("YOUR JOB", job)
+    sec("EVERYONE", all)
+    sec("IF SOMEONE DIES", ifs)
+    local team = {}
+    if #tanks > 0 then team[#team + 1] = "Tanks: " .. table.concat(tanks, ", ") end
+    if #heals > 0 then team[#team + 1] = "Healers: " .. table.concat(heals, ", ") end
+    sec("YOUR TEAM", team)
+    body = table.concat(L, "\n")
+    local head = ("%s v%d"):format(p.boss, p.ver)
     if preview then
-      card.sub:SetText("Test mode preview: what " .. who .. " sees")
+      card.sub:SetText(head .. " - test preview")
     else
       local from = h.from and h.from ~= "pasted" and (" from " .. h.from) or ""
-      card.sub:SetText((h.accepted and ("Accepted" .. from) or ("New" .. from .. ": press Accept")) .. (test and " (test)" or ""))
+      card.sub:SetText(head .. " - " .. (h.accepted and ("accepted" .. from) or ("new" .. from .. ": press Accept")) .. (test and " (test)" or ""))
     end
   end
+  local top = math.max(44, card.title:GetStringHeight() + 4 + card.sub:GetStringHeight())
+  card.body:ClearAllPoints()
+  card.body:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -(12 + top + 10))
+  card.body:SetPoint("RIGHT", card, "RIGHT", -12, 0)
   card.body:SetText(body)
   card.accept:SetShown((not preview) and h and not h.accepted and true or false)
-  local hgt = 12 + card.title:GetStringHeight() + 4 + card.sub:GetStringHeight() + 8 + card.body:GetStringHeight() + 12
+  local hgt = 12 + top + 10 + card.body:GetStringHeight() + 12
   if card.accept:IsShown() then hgt = hgt + 30 end
   card:SetHeight(math.max(80, hgt))
 end
@@ -660,21 +760,29 @@ local function buildCard()
   local St = ns.Style
   card = CreateFrame("Frame", "WoWAssistantRaidAssignCard", UIParent, "BackdropTemplate")
   ns.Style.SkinBackdrop(card)
-  card:SetSize(300, 100)
+  card:SetSize(340, 100)
   card:SetPoint("RIGHT", UIParent, "RIGHT", -260, 120)
   card:SetFrameStrata("MEDIUM")
   ns.MakeMovable(card, "raidassigncard")
   ns.AddCloseButton(card, { name = "Your assignments", onClose = function() card:Hide() end })
-  card.title = card:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  card.title:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -12)
+  card.av = card:CreateTexture(nil, "ARTWORK")
+  card.av:SetSize(40, 40)
+  card.av:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -12)
+  card.role = card:CreateTexture(nil, "OVERLAY")
+  card.role:SetSize(16, 16)
+  card.role:SetPoint("BOTTOMRIGHT", card.av, "BOTTOMRIGHT", 4, -4)
+  card.title = card:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  card.title:SetPoint("TOPLEFT", card.av, "TOPRIGHT", 10, -2)
   card.title:SetPoint("RIGHT", card, "RIGHT", -28, 0)
   card.title:SetJustifyH("LEFT")
   card.title:SetTextColor(St.GOLD[1], St.GOLD[2], St.GOLD[3])
   card.sub = card:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   card.sub:SetPoint("TOPLEFT", card.title, "BOTTOMLEFT", 0, -4)
+  card.sub:SetPoint("RIGHT", card, "RIGHT", -12, 0)
+  card.sub:SetJustifyH("LEFT")
   card.sub:SetTextColor(St.MUTED[1], St.MUTED[2], St.MUTED[3])
   card.body = card:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-  card.body:SetPoint("TOPLEFT", card.sub, "BOTTOMLEFT", 0, -8)
+  card.body:SetPoint("TOPLEFT", card, "TOPLEFT", 12, -66)
   card.body:SetPoint("RIGHT", card, "RIGHT", -12, 0)
   card.body:SetJustifyH("LEFT")
   card.body:SetSpacing(3)

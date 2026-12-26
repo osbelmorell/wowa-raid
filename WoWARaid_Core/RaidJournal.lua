@@ -111,6 +111,57 @@ local SEVC = { High = { 1, 0.3, 0.25 }, Medium = { 1, 0.8, 0.15 }, Low = { 0.3, 
 -- style v2 (mockup 2.1): the severity also as a word, so the edge colour is never the only signal (DESIGN.md 7.12)
 local SEVW = { High = "Deadly", Medium = "Hurts", Low = "Light" }
 local cardPool = {}
+-- D-364 (user: "it does not say for how much each ability hits"): hit sizes measured by the Raid Lab from your logs
+-- (ns.RaidLab.bosses[key].hits): median hit, biggest, school, how much armor took off (hit vs baseAmount, H122 d), on the
+-- tanks vs on everyone else, and per tank with their armor, so the raid can work out who takes it best and which cooldown fits.
+local function big(n)
+  local s = tostring(math.floor((n or 0) + 0.5))
+  local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse()
+  return (out:gsub("^,", ""))
+end
+local function armorCut(h)
+  if not h.base or h.base <= 0 then return nil end
+  return 1 - h.avg / h.base
+end
+local function cutText(cut)
+  if not cut then return "" end
+  local p = math.floor(cut * 100 + 0.5)
+  if p >= 5 then return ("armor / resist took off %d%%"):format(p) end
+  if p <= -5 then return ("lands %d%% over its base (stacks or a debuff make it grow)"):format(-p) end
+  return "armor did not reduce it"
+end
+local function hitLine(h, tick)
+  local t = { ("Hits %s (biggest %s)"):format(big(h.med), big(h.max)) }
+  if h.school and h.school ~= "" then t[#t + 1] = h.school end
+  local ct = cutText(armorCut(h)); if ct ~= "" then t[#t + 1] = ct end
+  local s = table.concat(t, " · ")
+  if h.tank and h.tank.n > 0 and h.other and h.other.n > 0 then
+    s = s .. ("\nOn tanks %s (biggest %s), on others %s (biggest %s)"):format(big(h.tank.med), big(h.tank.max), big(h.other.med), big(h.other.max))
+  end
+  if h.byTank and #h.byTank > 0 then
+    local p = {}
+    for _, bt in ipairs(h.byTank) do
+      p[#p + 1] = ("%s %s avg, biggest %s%s"):format(bt.name, big(bt.avg), big(bt.max), bt.cut and (", armor took " .. math.floor(bt.cut * 100 + 0.5) .. "%") or "")
+    end
+    s = s .. "\nPer tank: " .. table.concat(p, " · ")
+  end
+  if tick then s = s .. ("\nPlus ticks of %s (biggest %s)"):format(big(tick.med), big(tick.max)) end
+  return s
+end
+local function hitsFor(key)
+  local s = lab(key)
+  return s and s.hits or {}
+end
+local function hitFind(key, name)
+  local hit, tick
+  local k = name:lower()
+  for _, h in ipairs(hitsFor(key)) do
+    if h.name:lower() == k then
+      if h.dot then tick = tick or h else hit = hit or h end
+    end
+  end
+  return hit, tick
+end
 local function abilitiesOf(b, role)
   local by, order = {}, {}
   local function add(e, t, inLoop)
@@ -160,6 +211,8 @@ local function abilitiesOf(b, role)
     end
     local say = a.ev.say or {}
     a.todo = say[role] or (b.avoid and b.avoid[a.key]) or say.all or ""
+    local hh, ht = hitFind(b.key, a.name) -- D-364
+    if hh or ht then a.hitLine = hitLine(hh or ht, hh and ht or nil) end
   end
   table.sort(order, function(x, y)
     if x.mine ~= y.mine then return x.mine end
@@ -207,6 +260,7 @@ local function fillCard(c, a)
     .. (a.whoText ~= "" and (" · " .. a.whoText) or "") .. "|r")
   c.when:SetText(a.when)
   local body = a.todo .. (a.labLine and ((a.todo ~= "" and "\n" or "") .. C_MUTED .. a.labLine .. "|r") or "")
+  if a.hitLine then body = body .. (body ~= "" and "\n" or "") .. C_ROLE .. a.hitLine .. "|r" end -- D-364
   c.text:SetText(body)
   c:SetHeight(math.max(56, 30 + (body ~= "" and c.text:GetStringHeight() or 0) + 12))
   c:SetAlpha(a.mine and 1 or 0.5)
@@ -643,6 +697,25 @@ local function renderBoss(L, b)
         L[#L + 1] = C_MUTED .. "From the raid guides (checked against each other); your logs have no pulls yet, so no times. Type /combatlog before the first pull.|r"
       end
       if b.cycle and b.cycle.syncTip then L[#L + 1] = C_MUTED .. b.cycle.syncTip .. "|r" end
+      local hl = hitsFor(b.key) -- D-364: every measured hit, melee and adds included, biggest on the tanks first
+      if #hl > 0 then
+        L[#L + 1] = head("How hard it hits: the tank math")
+        L[#L + 1] = C_MUTED .. "From your logs, every pull of this boss. A hit is what landed after armor, absorbs and resists. Compare tanks on the same hit; physical hits shrink with armor, magic ones need a magic defensive or a heal ahead.|r"
+        local tk, ot = {}, {}
+        for _, h in ipairs(hl) do
+          if h.tank and h.tank.n > 0 and h.tank.n * 2 >= h.n then tk[#tk + 1] = h else ot[#ot + 1] = h end
+        end
+        table.sort(tk, function(x, y) return (x.tank.max or 0) > (y.tank.max or 0) end)
+        local function block(list)
+          local o = {}
+          for _, h in ipairs(list) do
+            o[#o + 1] = ("%s%s|r (%s%s, %d hits)\n%s"):format(C_ROLE, h.name, h.src, h.dot and ", ticks" or "", h.n, hitLine(h))
+          end
+          return table.concat(o, "\n\n")
+        end
+        if #tk > 0 then L[#L + 1] = C_LEAD .. "Mostly on the tanks|r\n" .. block(tk) end
+        if #ot > 0 then L[#L + 1] = C_LEAD .. "On the raid|r\n" .. block(ot) end
+      end
     end
   elseif tab == "timeline" then
     local tl = timelineText(b, role, lead)
