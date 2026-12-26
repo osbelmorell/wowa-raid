@@ -345,9 +345,81 @@ local function drawFx(B, s)
     if mc then u.ring:SetColorTexture(mc[1], mc[2], mc[3], 1) end
   end
 end
+-- 1.12.1 (user: "hard to know what spell is refering 2 can we improve the UI there"): a step names its spells
+-- (spells = { "Name", ... }, the boss's own timer names); the band above the board shows their icons with the step
+-- title, and iconAt = { { x, y }, ... } puts each icon on the board where it lands. Icons: the timer's icon or
+-- C_Spell.GetSpellTexture(spell) (B41); a name with no icon still shows in the title.
+local function spellTex(e)
+  if e.icon then return e.icon end
+  if e.spell and C_Spell and C_Spell.GetSpellTexture then
+    local ok, t = pcall(C_Spell.GetSpellTexture, e.spell)
+    if ok then return t end
+  end
+end
+local function spellsOf(B, s)
+  local out = {}
+  for _, nm in ipairs(s.spells or {}) do
+    local tex
+    for _, e in ipairs(B.boss and B.boss.timers or {}) do
+      if not tex and type(e.name) == "string" and e.name:lower() == nm:lower() then tex = spellTex(e) end
+    end
+    out[#out + 1] = { name = nm, tex = tex }
+  end
+  return out
+end
+local function drawSpells(B, s)
+  local sp = spellsOf(B, s)
+  local x, n = 0, 0
+  for _, e in ipairs(sp) do
+    if e.tex then
+      n = n + 1
+      local ic = B.bandIcons[n]
+      if not ic then
+        ic = B.band:CreateTexture(nil, "ARTWORK")
+        ic:SetSize(26, 26)
+        ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        B.bandIcons[n] = ic
+      end
+      ic:SetTexture(e.tex)
+      ic:ClearAllPoints()
+      ic:SetPoint("LEFT", B.band, "LEFT", x, 0)
+      ic:Show()
+      x = x + 30
+    end
+  end
+  for i = n + 1, #B.bandIcons do B.bandIcons[i]:Hide() end
+  B.bandText:ClearAllPoints()
+  B.bandText:SetPoint("LEFT", B.band, "LEFT", x + (x > 0 and 4 or 0), 0)
+  B.bandText:SetWidth(B.w - x - 8)
+  B.bandText:SetText(s.title or "")
+  -- the same icons on the board, where the spell lands
+  local m = 0
+  for i, p in ipairs(s.iconAt or {}) do
+    local e = sp[i]
+    if e and e.tex then
+      m = m + 1
+      local t = B.icons[m]
+      if not t then
+        t = { bd = B.fx:CreateTexture(nil, "OVERLAY"), ic = B.fx:CreateTexture(nil, "OVERLAY") }
+        t.bd:SetSize(28, 28)
+        t.bd:SetColorTexture(0, 0, 0, 0.9)
+        t.ic:SetSize(24, 24)
+        t.ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        t.ic:SetPoint("CENTER", t.bd, "CENTER", 0, 0)
+        B.icons[m] = t
+      end
+      t.ic:SetTexture(e.tex)
+      local x2, y2 = px(B, p)
+      t.bd:ClearAllPoints()
+      t.bd:SetPoint("CENTER", B, "TOPLEFT", x2, -y2)
+      t.bd:Show(); t.ic:Show()
+    end
+  end
+  for i = m + 1, #B.icons do B.icons[i].bd:Hide(); B.icons[i].ic:Hide() end
+end
 local function stepText(B, s, focus)
   local myRole = focus and (ns.RaidRole())
-  local L = { C_GOLD .. (s.title or "") .. "|r" }
+  local L = {}
   for _, r in ipairs(SAY) do
     local t = s.say and s.say[r[1]]
     if t and t ~= "" and (not myRole or r[1] == "all" or r[1] == myRole) then L[#L + 1] = C_GOLD .. r[2] .. ":|r " .. t end
@@ -368,6 +440,7 @@ local function show(B, i, how) -- how: "now" = no glide, "jump" = glide from whe
   B.t = how == "now" and GLIDE or 0
   B.ang = -0.3
   drawFx(B, s)
+  drawSpells(B, s)
   B.cap:SetText(stepText(B, s, B.focus))
   B.count:SetText(i == 1 and "Before the pull" or ("Step %d of %d"):format(i - 1, #B.data - 1))
   B.prev:SetEnabled(i > 1)
@@ -429,6 +502,13 @@ local function build(V)
   B.foc:SetPoint("LEFT", B.again, "RIGHT", 8, 0)
   B.count = B.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
   B.count:SetPoint("RIGHT", B.bar, "RIGHT", -4, 0)
+  -- the band between the controls and the board: the step's spell icons and its title
+  B.band = CreateFrame("Frame", nil, V)
+  B.band:SetSize(B.w, 28)
+  B.bandIcons, B.icons = {}, {}
+  B.bandText = B.band:CreateFontString(nil, "OVERLAY", "GameFontNormalLarge")
+  B.bandText:SetJustifyH("LEFT")
+  B.bandText:SetWordWrap(false)
   B.cap = V:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
   B.cap:SetWidth(B.w)
   B.cap:SetJustifyH("LEFT")
@@ -449,7 +529,7 @@ end
 function RS.Draw(V, b, y)
   local B = V.stepBoard or build(V)
   if B.key ~= b.key then
-    B.key, B.data = b.key, b.steps
+    B.key, B.data, B.boss = b.key, b.steps, b
     B.full = resolve(b.steps)
     for _, u in pairs(B.units) do u:Hide() end
     B.units, B.shown = {}, {}
@@ -465,16 +545,20 @@ function RS.Draw(V, b, y)
   B.bar:ClearAllPoints()
   B.bar:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -y)
   B.bar:Show()
+  B.band:ClearAllPoints()
+  B.band:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 24 + 8))
+  B.band:Show()
+  local top = y + 24 + 8 + 28 + 6
   B:ClearAllPoints()
-  B:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 24 + 8))
+  B:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -top)
   B:Show()
   B.cap:ClearAllPoints()
-  B.cap:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(y + 24 + 8 + B.h + 10))
+  B.cap:SetPoint("TOPLEFT", V, "TOPLEFT", 0, -(top + B.h + 10))
   B.cap:Show()
-  return 24 + 8 + B.h + 10 + math.ceil(B.capH) + 8
+  return (top - y) + B.h + 10 + math.ceil(B.capH) + 8
 end
 function RS.Hide(V, all)
   local B = V.stepBoard
-  if B then B:Hide(); B.bar:Hide(); B.cap:Hide() end
+  if B then B:Hide(); B.bar:Hide(); B.band:Hide(); B.cap:Hide() end
   if all and V.stepModes then V.stepModes:Hide() end
 end
