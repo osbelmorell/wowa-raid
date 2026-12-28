@@ -423,8 +423,9 @@ local function walkParse(rp)
     end
     return t
   end
-  local P = { units = {}, boss = track(rp.boss) }
+  local P = { units = {}, boss = track(rp.boss), adds = {} }
   for _, un in ipairs(rp.units or {}) do P.units[#P.units + 1] = { n = un.n, c = un.c, r = un.r, d = un.d, tr = track(un.p) } end
+  for _, a in ipairs(rp.adds or {}) do P.adds[#P.adds + 1] = { n = a.n, tr = track(a.p) } end -- D-374: e.g. Khalith
   rp.parsed = P
   return P
 end
@@ -507,6 +508,25 @@ local function walkDraw(V)
   if bu then
     W.boss:ClearAllPoints(); W.boss:SetPoint("CENTER", V.art, "TOPLEFT", bu * aw, -bv * ah); W.boss:Show()
   else W.boss:Hide() end
+  -- D-374 (novice sim: "where was Khalith?"): the other boss-side units, a pink square with their first name
+  for i, a in ipairs(P.adds) do
+    local f = W.adds[i]
+    if not f then
+      f = CreateFrame("Frame", nil, V.art)
+      f:SetSize(14, 14)
+      f.bg = f:CreateTexture(nil, "ARTWORK")
+      f.bg:SetAllPoints(f)
+      f.bg:SetColorTexture(1, 0.45, 0.75, 0.95)
+      f.txt = f:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+      f.txt:SetPoint("TOP", f, "BOTTOM", 0, -1)
+      W.adds[i] = f
+    end
+    f.txt:SetText((a.n:match("^(%S+)")))
+    f:SetFrameLevel(V.art:GetFrameLevel() + 6)
+    local au, av = walkAt(a.tr, t, rp.dt)
+    if au then f:ClearAllPoints(); f:SetPoint("CENTER", V.art, "TOPLEFT", au * aw, -av * ah); f:Show() else f:Hide() end
+  end
+  for i = #P.adds + 1, #W.adds do W.adds[i]:Hide() end
   -- caption: the boss's latest cast (shown 6 s) and what your role does
   local cap
   for _, c in ipairs(rp.casts or {}) do
@@ -526,10 +546,9 @@ local function walkSetPlay(V, on)
 end
 local function drawWalk(V, plan, bossKey, y)
   local St = ns.Style
-  local rp = plan.replay
   local W = V.walk
   if not W then
-    W = { units = {}, t = 0, speed = 1 }
+    W = { units = {}, adds = {}, t = 0, speed = 1 }
     V.walk = W
     W.bar = CreateFrame("Frame", nil, V)
     W.bar:SetSize(PANE_W, 24)
@@ -557,6 +576,13 @@ local function drawWalk(V, plan, bossKey, y)
       walkDraw(V)
     end)
     W.foc:SetPoint("LEFT", W.spd, "RIGHT", 8, 0)
+    -- D-374 (novice sim: the replay showed only an old kill, never the pull you just did): fastest kill / your last pull
+    W.pick = walkButton(W.bar, "Your last pull", 112, function()
+      W.which = (W.which == "last") and "kill" or "last"
+      W.key = nil
+      ns.RaidGuideRefresh(true)
+    end)
+    W.pick:SetPoint("LEFT", W.foc, "RIGHT", 8, 0)
     W.clock = W.bar:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
     W.clock:SetPoint("RIGHT", W.bar, "RIGHT", -4, 0)
     W.cap = V:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
@@ -578,6 +604,10 @@ local function drawWalk(V, plan, bossKey, y)
       walkDraw(V)
     end)
   end
+  local useLast = plan.last and (W.which == "last" or not plan.replay)
+  local rp = useLast and plan.last or plan.replay
+  W.pick:SetShown(plan.last ~= nil and plan.replay ~= nil)
+  W.pick:SetText(useLast and "Fastest kill" or "Your last pull")
   if W.key ~= bossKey then
     W.key, W.rp, W.t = bossKey, rp, 0
     W.tips = walkTips(bossKey)
@@ -599,6 +629,7 @@ local function hideWalk(V)
   if not W then return end
   walkSetPlay(V, false)
   W.bar:Hide(); W.cap:Hide(); W.boss:Hide(); W.driver:Hide()
+  for _, f in ipairs(W.adds or {}) do f:Hide() end
   for _, f in ipairs(W.units) do f:Hide(); f.dead:Hide() end
   W.key = nil
 end
@@ -606,7 +637,7 @@ end
 local function mapAlt(bossKey)
   local plan = planFor(bossKey)
   if #mapFloors() > 0 then return "Game map" end
-  if plan and plan.replay then return "Replay: your fastest kill" end
+  if plan and (plan.replay or plan.last) then return "Replay: your pulls" end
   if plan then return "Room plan from your logs" end
 end
 local function bossByKey(k)
@@ -655,7 +686,7 @@ local function drawMap(bossKey, y)
     for _, t in ipairs(V.tiles) do t:Hide() end
     for _, p in ipairs(V.pins) do p:Hide() end
     local ph = drawPlan(V, plan, top)
-    if plan.replay then -- D-366: the walkthrough under the plan; the static marks give way to the moving raid
+    if plan.replay or plan.last then -- D-366: the walkthrough under the plan (D-374: or your last pull); the static marks give way to the moving raid
       for _, t in ipairs(V.marks or {}) do t:Hide() end
       for _, t in ipairs(V.dots or {}) do t:Hide() end
       ph = ph + drawWalk(V, plan, bossKey, ph)
@@ -1098,10 +1129,14 @@ local function renderBoss(L, b)
         .. "to the next moment; \"Play this step\" shows the move again; \"My role only\" keeps your role's lines and dims the others.|r"
     elseif #mapFloors() == 0 and plan then
       L[#L + 1] = { map = b.key }
-      local rp = plan.replay
+      local rp = plan.replay or plan.last
       if rp then -- D-366
-        L[#L + 1] = ("Walkthrough: your fastest kill (%s, %s) replayed on the room, every raider as their class icon where they really stood (you in a gold frame). "
-          .. "Press Play; captions show each boss cast and what your role does. \"My role only\" dims the rest; red = someone died there."):format(clock(rp.dur), (rp.when or ""):match("^(%d+/%d+)") or "")
+        L[#L + 1] = ("Walkthrough: %s (%s, %s) replayed on the room, every raider as their class icon where they really stood (you in a gold frame). "
+          .. "Press Play; captions show each boss cast and what your role does. \"My role only\" dims the rest; red = someone died there."):format(rp.kill and "your fastest kill" or "your last pull", clock(rp.dur), (rp.when or ""):match("^(%d+/%d+)") or "")
+        if plan.last and plan.replay then
+          L[#L + 1] = ("\"Your last pull\" plays your latest pull (%s, %s, %s) instead: watch where the bosses went (pink = %s) and where each death happened."):format(
+            plan.last.kill and "a kill" or "a wipe", clock(plan.last.dur), (plan.last.when or ""):match("^(%d+/%d+)") or "", "the second boss")
+        end
       else
         L[#L + 1] = ("Room plan from your combat logs: where your raid stood in %d pulls (lighter = stood there more). North is up. "
           .. "Icons = where each role usually stood; gold = where the boss starts; red dots = the latest deaths."):format(plan.pulls)

@@ -153,6 +153,17 @@ end
 
 local function held() return ns.db and ns.db.assignHeld end
 
+-- D-374: your own spot lines from the plan you hold, when it is for this boss (the fight review shows them)
+function A.HeldFor(bossName)
+  local h = held()
+  if not (h and h.text and bossName and h.boss and lower(h.boss) == lower(bossName)) then return nil end
+  local me = UnitName and UnitName("player")
+  if not me then return nil end
+  local out = {}
+  for _, e in ipairs((A.Mine(A.Parse(h.text), me))) do if e.label ~= "All" then out[#out + 1] = e end end
+  return out
+end
+
 local function setHeld(text, from)
   local p = A.Parse(text)
   if p.err then return nil, p.err end
@@ -396,7 +407,7 @@ function A.Example(key)
     local melee = isM or (flex and not job.Ranged and job.Melee ~= nil)
     local spot, text
     if melee and job.Melee then m = m + 1; spot, text = "M" .. m, job.Melee
-    elseif not melee and job.Ranged then r = r + 1; spot, text = "R" .. r, job.Ranged
+    elseif not melee and job.Ranged then r = r + 1; spot, text = "R" .. r, job["Ranged " .. r] or job.Ranged -- D-374: "Ranged 1" = R1's own job (webs)
     else d = d + 1; spot, text = "DPS" .. d, "full damage on " .. target end
     L[#L + 1] = ("%s %s: %s"):format(spot, pl.name, text)
     local kind = isM and "melee class" or isR and "ranged class" or "could be melee or ranged: check"
@@ -412,7 +423,8 @@ function A.Example(key)
       local pl = inRoster[cu.name]
       if pl then
         c = c + 1
-        L[#L + 1] = ("Cure%d %s: %s (%s)"):format(c, cu.name, job.Curers, cu.spells or "cure")
+        -- D-374 (novice sim: "(Cleanse)" read as a second job): the spell is named as the tool, not in brackets
+        L[#L + 1] = ("Cure%d %s: %s - cure with %s"):format(c, cu.name, job.Curers, cu.spells or "your cure spell")
         why(pl, "Cure" .. c, ("Cured in your logs (%s)."):format(cu.spells or "cure"))
       end
     end

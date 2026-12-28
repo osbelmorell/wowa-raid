@@ -100,8 +100,8 @@ local function jobFor(m, g, n)
   local target = b and ((b.targets and b.targets[1]) or b.name) or "the boss"
   if g == "tank" then return job["Tank " .. n] or (n == 1 and "tank the boss" or "off-tank: stay ready to taunt if T1 dies") end
   if g == "healer" then return job["Healer " .. n] or (n == 1 and "heal the tanks" or "heal the raid") end
-  if g == "melee" then return job.Melee or ("full damage on " .. target) end
-  if g == "ranged" then return job.Ranged or ("full damage on " .. target) end
+  if g == "melee" then return job["Melee " .. n] or job.Melee or ("full damage on " .. target) end
+  if g == "ranged" then return job["Ranged " .. n] or job.Ranged or ("full damage on " .. target) end -- D-374: R1 / R2 own jobs
   if g == "damage" then return "full damage on " .. target end
   return "what to do"
 end

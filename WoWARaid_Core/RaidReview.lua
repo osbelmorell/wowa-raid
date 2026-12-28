@@ -135,6 +135,7 @@ local function gather(p)
   end
   -- boss health left: damage the boss-side units took against their max health from your logs (Raid Lab)
   local bossPct
+  local unitPct = {} -- D-374: every boss-side unit's health left, by name (Khalith and Arrax die together)
   local labB = ns.RaidLab and ns.RaidLab.bosses and ns.RaidLab.bosses[p.key]
   local maxHp = labB and labB.maxHp
   local enemies = sessionSources(mtype("EnemyDamageTaken", 10))
@@ -142,6 +143,7 @@ local function gather(p)
     local b = ns.RaidBossByKey and ns.RaidBossByKey(p.key)
     for _, src in ipairs(enemies) do
       local nm, amt = plain(src.name), plain(src.totalAmount)
+      if nm and amt and maxHp[nm] then unitPct[nm] = math.max(0, 100 * (1 - amt / maxHp[nm])) end
       if nm and amt and maxHp[nm] and b and (nm == b.name or isBossName(b, nm)) then -- D-320: or one of its healthUnits
         bossPct = math.max(0, 100 * (1 - amt / maxHp[nm]))
       end
@@ -151,7 +153,7 @@ local function gather(p)
   local list = {}
   for _, x in pairs(players) do list[#list + 1] = x end
   table.sort(list, function(a, b) return a.dps > b.dps end)
-  return { players = list, deaths = deaths, avoid = avoid, meHits = meHits, bossPct = bossPct, hidden = hidden, got = got }
+  return { players = list, deaths = deaths, avoid = avoid, meHits = meHits, bossPct = bossPct, unitPct = unitPct, hidden = hidden, got = got }
 end
 
 ---------------------------------------------------------------------------
@@ -174,11 +176,31 @@ end
 local function analyse(p, g)
   local b = ns.RaidBossByKey and ns.RaidBossByKey(p.key)
   local wrong, worked, improve, you = {}, {}, {}, {}
+  local diedFirst -- D-374: the together unit that died first, for your own check
   local function addOnce(t, s) for _, x in ipairs(t) do if x == s then return end end; t[#t + 1] = s end
   if p.kill then
     worked[#worked + 1] = ("KILL in %s."):format(clock(p.dur))
   else
     wrong[#wrong + 1] = ("Wipe at %s%s."):format(clock(p.dur), g.bossPct and (" with the boss on ~" .. math.floor(g.bossPct + 0.5) .. "%") or "")
+  end
+  -- D-374 (novice sim: "why was the boss still at 26%?"): units that must die together. One at ~0% while another still has
+  -- health left = the wrong one died first; say which and what that costs (the boss data's together.tip).
+  local tg = b and b.together
+  if tg and g.unitPct and not p.kill then
+    local hp, dead, alive = {}, nil, nil
+    for _, nm in ipairs(tg) do
+      local v = g.unitPct[nm]
+      if v then
+        hp[#hp + 1] = ("%s ~%d%%"):format(nm, math.floor(v + 0.5))
+        if v < 0.5 then dead = dead or nm elseif v >= 3 then alive = alive or nm end
+      end
+    end
+    if #hp >= 2 then wrong[#wrong + 1] = "Health left: " .. table.concat(hp, ", ") .. "." end
+    if dead and alive then
+      wrong[#wrong + 1] = ("%s died while %s still had health."):format(dead, alive)
+      diedFirst = dead
+      if tg.tip then addOnce(improve, tg.tip) end
+    end
   end
   if b and b.enrage and p.dur >= b.enrage - 1 and not p.kill then -- D-320: any boss whose data has an enrage
     -- D-322 (audit R1): the in-game review cannot see whether Berserk was cast; when the data says it is not on every
@@ -211,6 +233,16 @@ local function analyse(p, g)
   else
     local d0 = D[1]
     wrong[#wrong + 1] = ("%d death(s). First: %s%s%s."):format(nd, d0.n, d0.t and (" at " .. clock(d0.t)) or "", d0.by and (", killed by " .. d0.by) or "")
+    -- D-374 (novice sim: "who were the other deaths?"): every death in order, with what killed them (and whose melee)
+    if nd > 1 then
+      local all = {}
+      for i, d in ipairs(D) do
+        if i > 8 then all[#all + 1] = ("+%d more"):format(nd - 8); break end
+        local by = d.by and (d.mob and (d.by .. " from " .. d.mob) or d.by)
+        all[#all + 1] = ("%s %s%s"):format(d.n, d.t and clock(d.t) or "", by and (" (" .. by .. ")") or "")
+      end
+      wrong[#wrong + 1] = "Deaths: " .. table.concat(all, ", ") .. "."
+    end
     local by = {}
     for _, d in ipairs(D) do if d.by then by[d.by] = (by[d.by] or 0) + 1 end end
     for ab, n in pairs(by) do
@@ -258,7 +290,9 @@ local function analyse(p, g)
     if x.me then
       you[#you + 1] = ("Damage: %s per second (#%d of %d)%s."):format(k(x.dps), i, #g.players, x.hps > 100 and (", healing " .. k(x.hps) .. " per second") or "")
       if x.died then
-        you[#you + 1] = ("You died%s to %s."):format(x.diedAt and (" at " .. clock(x.diedAt)) or "", x.died)
+        local mob
+        for _, d in ipairs(g.deaths) do if d.n == x.n then mob = d.mob end end
+        you[#you + 1] = ("You died%s to %s%s."):format(x.diedAt and (" at " .. clock(x.diedAt)) or "", x.died, mob and (" from " .. mob) or "")
         local t = tipFor(b, x.died)
         if t then you[#you + 1] = "Next time: " .. t end
       else
@@ -274,8 +308,24 @@ local function analyse(p, g)
         for _, sp in ipairs(g.meHits) do h[#h + 1] = ("%s %s"):format(sp.name, k(sp.amount)) end
         you[#you + 1] = "What hit you most: " .. table.concat(h, ", ") .. "."
       end
-      local rl = b and b.roles and b.roles[role]
-      if rl and rl[1] then you[#you + 1] = ("Your job (%s): %s"):format(role, rl[1]) end
+      -- D-374 (novice sim: Stormkeel's review left out his cure job): your own lines from the assignment you hold, if it
+      -- is for this boss; else the role's first line
+      local mine = ns.Assign and ns.Assign.HeldFor and ns.Assign.HeldFor(b and b.name)
+      if mine and #mine > 0 then
+        for _, e in ipairs(mine) do you[#you + 1] = ("Your job (%s): %s"):format(e.label, e.text) end
+      else
+        local rl = b and b.roles and b.roles[role]
+        if rl and rl[1] then you[#you + 1] = ("Your job (%s): %s"):format(role, rl[1]) end
+      end
+      -- D-374 (novice sim: "You stayed alive" ended the story for the players who caused the wipe): what the game can't
+      -- see, asked as a question to yourself
+      local sc = b and b.selfCheck and b.selfCheck[role]
+      if sc then you[#you + 1] = "Check yourself: " .. sc end
+      -- D-374 round 3 (novice sim: "the review does not say who hit Khalith"): the game does not tell who hit which unit,
+      -- so ask every player about the things they forget: their pet, spells that keep hurting, slows that do damage
+      if diedFirst then
+        you[#you + 1] = ("Did anything of yours hit %s after \"Off\" was called: your pet, a spell that keeps hurting, a slow that does damage? Any of these kills it first."):format(diedFirst)
+      end
     end
   end
   return wrong, worked, improve, you
